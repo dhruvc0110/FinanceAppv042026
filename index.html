@@ -2066,6 +2066,17 @@ function startApp() {
   } catch(e) { /* column already exists — safe to ignore */ }
   _txPostingFilterOn = true;
 
+  // Repeatable templates and scheduled (future) transactions carry the same
+  // two flags, so a template can create its transactions already marked
+  // Pending Reconciliation / Pending Posting, and a future-dated one keeps
+  // them when it posts (migrateFutureTransactions copies them across).
+  for (const tbl of ['RepeatableTransaction', 'FutureTransaction']) {
+    for (const col of ['isPending', 'isPendingPosting']) {
+      try { db.run(`ALTER TABLE ${tbl} ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`); }
+      catch(e) { /* column already exists — safe to ignore */ }
+    }
+  }
+
   // Ensure linkedTxId column exists on Transaction (migration for existing DBs).
   // Used by the Refund flow as the authoritative parent pointer (refund row →
   // original tx) for computing "refunded so far".
@@ -4858,7 +4869,7 @@ function txSaveForm() {
          WHERE id=?`,
         [trxDate, period, desc, amt, drId, crId, drSub||null, crSub||null, notes||null, now, editId]
       );
-      if (!isFTEdit) db.run('UPDATE "Transaction" SET isPending=?, isPendingPosting=? WHERE id=?', [isPend, isPendPost, editId]);
+      db.run(`UPDATE ${tbl} SET isPending=?, isPendingPosting=? WHERE id=?`, [isPend, isPendPost, editId]);
     } else {
       // _txSaveToFuture is set by ftShowNewForm() for the Future Transactions page
       const isFuture = (typeof _txSaveToFuture !== 'undefined' && _txSaveToFuture) || date > localYmd();
@@ -4866,9 +4877,9 @@ function txSaveForm() {
       if (isFuture) {
         db.run(
           `INSERT INTO FutureTransaction
-           (id,trxDate,period,description,amount,drAccountId,crAccountId,drSubId,crSubId,notes,importSource,createdAt,updatedAt)
-           VALUES (?,?,?,?,?,?,?,?,?,?,'Scheduled',?,?)`,
-          [id, trxDate, period, desc, amt, drId, crId, drSub||null, crSub||null, notes||null, now, now]
+           (id,trxDate,period,description,amount,drAccountId,crAccountId,drSubId,crSubId,notes,importSource,isPending,isPendingPosting,createdAt,updatedAt)
+           VALUES (?,?,?,?,?,?,?,?,?,?,'Scheduled',?,?,?,?)`,
+          [id, trxDate, period, desc, amt, drId, crId, drSub||null, crSub||null, notes||null, isPend, isPendPost, now, now]
         );
       } else {
         db.run(
@@ -4912,11 +4923,11 @@ function migrateFutureTransactions() {
     db.run(
       `INSERT OR IGNORE INTO "Transaction"
        (id,trxDate,period,description,amount,
-        drAccountId,crAccountId,drSubId,crSubId,notes,isReconciled,importSource,createdAt,updatedAt)
-       VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?,?)`,
+        drAccountId,crAccountId,drSubId,crSubId,notes,isReconciled,importSource,isPending,isPendingPosting,createdAt,updatedAt)
+       VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)`,
       [ft.id, ft.trxDate, ft.period, String(ft.description), ft.amount,
        ft.drAccountId, ft.crAccountId, ft.drSubId||null, ft.crSubId||null,
-       ft.notes||null, src, ft.createdAt||now, now]
+       ft.notes||null, src, ft.isPending?1:0, ft.isPendingPosting?1:0, ft.createdAt||now, now]
     );
     db.run('DELETE FROM FutureTransaction WHERE id=?', [ft.id]);
   }
@@ -4951,19 +4962,19 @@ function generateRepeatables() {
       db.run(
         `INSERT OR IGNORE INTO FutureTransaction
          (id,trxDate,period,description,amount,
-          drAccountId,crAccountId,drSubId,crSubId,notes,importSource,createdAt,updatedAt)
-         VALUES (?,?,?,?,?,?,?,?,?,?,'Recurring',?,?)`,
+          drAccountId,crAccountId,drSubId,crSubId,notes,importSource,isPending,isPendingPosting,createdAt,updatedAt)
+         VALUES (?,?,?,?,?,?,?,?,?,?,'Recurring',?,?,?,?)`,
         [txId, dateStr+'T12:00:00.000Z', cp, String(r.description), r.amount,
-         r.drAccountId, r.crAccountId, r.drSubId||null, r.crSubId||null, r.notes||null, now, now]
+         r.drAccountId, r.crAccountId, r.drSubId||null, r.crSubId||null, r.notes||null, r.isPending?1:0, r.isPendingPosting?1:0, now, now]
       );
     } else {
       db.run(
         `INSERT OR IGNORE INTO "Transaction"
          (id,trxDate,period,description,amount,
-          drAccountId,crAccountId,drSubId,crSubId,notes,isReconciled,importSource,createdAt,updatedAt)
-         VALUES (?,?,?,?,?,?,?,?,?,?,0,'Recurring',?,?)`,
+          drAccountId,crAccountId,drSubId,crSubId,notes,isReconciled,importSource,isPending,isPendingPosting,createdAt,updatedAt)
+         VALUES (?,?,?,?,?,?,?,?,?,?,0,'Recurring',?,?,?,?)`,
         [txId, dateStr+'T12:00:00.000Z', cp, String(r.description), r.amount,
-         r.drAccountId, r.crAccountId, r.drSubId||null, r.crSubId||null, r.notes||null, now, now]
+         r.drAccountId, r.crAccountId, r.drSubId||null, r.crSubId||null, r.notes||null, r.isPending?1:0, r.isPendingPosting?1:0, now, now]
       );
     }
     db.run(
@@ -7800,7 +7811,7 @@ function _renderSettingsPage(container) {
   function repeatableTab() {
     const reps = query(`
       SELECT r.id, r.name, r.description, r.amount, r.dayOfMonth,
-        r.isAutoGenerate, r.status, r.lastGeneratedPeriod,
+        r.isAutoGenerate, r.status, r.lastGeneratedPeriod, r.isPending, r.isPendingPosting,
         COALESCE(r.templateType,'Undefined') AS templateType,
         da.code AS drCode, da.name AS drName,
         ca.code AS crCode, ca.name AS crName
@@ -7840,7 +7851,7 @@ function _renderSettingsPage(container) {
         const isActive = r.status === 'ACTIVE';
         return `<tr class="border-t border-slate-100 hover:bg-slate-50 ${isActive?'':'opacity-50'}">
           <td class="px-3 py-2 text-sm font-medium text-slate-800">${escHtml(r.name)}</td>
-          <td class="px-3 py-2 text-sm text-slate-600">${escHtml(r.description||'')}</td>
+          <td class="px-3 py-2 text-sm text-slate-600">${escHtml(r.description||'')}${_repFlagBadges(r)}</td>
           <td class="px-3 py-2 text-sm text-slate-800 text-right font-medium">${fmtCurrency(r.amount,2)}</td>
           <td class="px-3 py-2 text-xs text-slate-500">${escHtml(r.drCode||'')} ${escHtml(r.drName||'')}</td>
           <td class="px-3 py-2 text-xs text-slate-500">${escHtml(r.crCode||'')} ${escHtml(r.crName||'')}</td>
@@ -8401,6 +8412,19 @@ function _renderSettingsPage(container) {
             <label class="flex items-center gap-2 cursor-pointer">
               <input type="checkbox" id="repActive" checked class="w-4 h-4 accent-slate-700">
               <span class="text-sm text-slate-700">Active</span>
+            </label>
+          </div>
+          <div class="col-span-2 space-y-1.5">
+            <div class="text-xs text-slate-500">Transactions created from this template start as:</div>
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input type="checkbox" id="repPending" class="w-4 h-4 accent-amber-600">
+              <span class="text-sm text-slate-700">Pending Reconciliation</span>
+              <span class="text-xs text-slate-400">(posted, still to check)</span>
+            </label>
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input type="checkbox" id="repPendingPosting" class="w-4 h-4 accent-orange-600">
+              <span class="text-sm text-slate-700">Pending Posting</span>
+              <span class="text-xs text-slate-400">(not counted until you untick it)</span>
             </label>
           </div>
         </div>
@@ -10429,7 +10453,7 @@ function _renderFTPage(container) {
       t.drAccountId, da.name AS drName,
       t.crAccountId, ca.name AS crName,
       t.drSubId, ds.name AS drSubName,
-      t.crSubId, cs.name AS crSubName, t.notes, t.createdAt
+      t.crSubId, cs.name AS crSubName, t.notes, t.createdAt, t.isPending, t.isPendingPosting
     FROM FutureTransaction t
     LEFT JOIN Account da ON t.drAccountId=da.id
     LEFT JOIN Account ca ON t.crAccountId=ca.id
@@ -10449,7 +10473,7 @@ function _renderFTPage(container) {
     return `<tr class="border-t border-slate-100 hover:bg-slate-50 group">
       <td data-label="Date" class="px-3 py-2 text-sm text-slate-600 whitespace-nowrap">${fmtDate(r.trxDate)}</td>
       <td data-label="Created" class="tablet-hide px-3 py-2 text-sm text-slate-400 whitespace-nowrap">${fmtStamp(r.createdAt)}</td>
-      <td data-label="Description" class="px-3 py-2 text-sm text-slate-800 max-w-xs truncate">${escHtml(r.description)}</td>
+      <td data-label="Description" class="px-3 py-2 text-sm text-slate-800 max-w-xs truncate">${escHtml(r.description)}${_repFlagBadges(r)}</td>
       <td data-label="Amount" class="px-3 py-2 text-sm font-medium text-slate-800 text-right whitespace-nowrap">${fmtCurrency(r.amount,2)}</td>
       <td data-label="DR Account" class="px-3 py-2 text-sm text-slate-600 max-w-[150px] truncate" title="${drLabel}">${drLabel}</td>
       <td data-label="CR Account" class="px-3 py-2 text-sm text-slate-600 max-w-[150px] truncate" title="${crLabel}">${crLabel}</td>
@@ -10572,6 +10596,20 @@ function _renderFTPage(container) {
             <label class="block text-xs text-slate-500 mb-1">Notes <span class="text-slate-400">(optional)</span></label>
             <input id="txFormNotes" type="text" placeholder="Optional" class="${ic}">
           </div>
+          <div class="col-span-2">
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input id="txFormPending" type="checkbox" class="w-4 h-4 accent-slate-700">
+              <span class="text-sm text-slate-700">Pending Reconciliation</span>
+              <span class="text-xs text-slate-400">(posted, still to check)</span>
+            </label>
+          </div>
+          <div class="col-span-2">
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input id="txFormPendingPosting" type="checkbox" class="w-4 h-4 accent-orange-600">
+              <span class="text-sm text-slate-700">Pending Posting</span>
+              <span class="text-xs text-slate-400">(when it posts, keep it out of balances and reports until you untick it)</span>
+            </label>
+          </div>
         </div>
         <p id="txFormErr" style="display:none" class="text-xs text-red-500"></p>
         <div class="flex gap-3 pt-1">
@@ -10609,6 +10647,8 @@ function ftNextPage(tot)        { if(ftPage<tot-1){ftPage++;_renderFTPage();} }
 function ftShowNewForm() {
   _txSaveToFuture = true;
   document.getElementById('txFormTitle').textContent = 'New Future Transaction';
+  { const pc = document.getElementById('txFormPending'); if (pc) pc.checked = false; }
+  { const pp = document.getElementById('txFormPendingPosting'); if (pp) pp.checked = false; }
   document.getElementById('txFormEditId').value = '';
   document.getElementById('txFormDate').value   = '';
   document.getElementById('txFormAmt').value    = '';
@@ -10626,6 +10666,8 @@ function ftStartEdit(id) {
   if (!tx) return;
   document.getElementById('txFormTitle').textContent = 'Edit Future Transaction';
   document.getElementById('txFormEditId').value = 'FT:' + id; // FT: prefix signals FutureTransaction
+  { const pc = document.getElementById('txFormPending'); if (pc) pc.checked = !!tx.isPending; }
+  { const pp = document.getElementById('txFormPendingPosting'); if (pp) pp.checked = !!tx.isPendingPosting; }
   document.getElementById('txFormDate').value   = isoDate(tx.trxDate);
   document.getElementById('txFormAmt').value    = tx.amount;
   document.getElementById('txFormDesc').value   = tx.description||'';
@@ -12679,7 +12721,7 @@ function renderRepeatableInner(container) {
   const IC = 'w-full border border-slate-300 rounded px-2 py-1.5 text-sm text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400';
   const reps = query(`
     SELECT r.id, r.name, r.description, r.amount, r.dayOfMonth,
-      r.status, COALESCE(r.templateType,'Undefined') AS templateType,
+      r.status, COALESCE(r.templateType,'Undefined') AS templateType, r.isPending, r.isPendingPosting,
       da.code AS drCode, da.name AS drName,
       ca.code AS crCode, ca.name AS crName
     FROM RepeatableTransaction r
@@ -12718,7 +12760,7 @@ function renderRepeatableInner(container) {
       const isActive = r.status === 'ACTIVE';
       return `<tr class="border-t border-slate-100 hover:bg-slate-50 ${isActive ? '' : 'opacity-50'}">
         <td data-label="Name" class="px-3 py-2 text-sm font-medium text-slate-800">${escHtml(r.name)}</td>
-        <td data-label="Description" class="px-3 py-2 text-sm text-slate-600">${escHtml(r.description || '')}</td>
+        <td data-label="Description" class="px-3 py-2 text-sm text-slate-600">${escHtml(r.description || '')}${_repFlagBadges(r)}</td>
         <td data-label="Amount" class="px-3 py-2 text-sm text-slate-800 text-right font-medium">${fmtCurrency(r.amount, 2)}</td>
         <td data-label="DR Account" class="px-3 py-2 text-xs text-slate-500">${escHtml(r.drCode || '')} ${escHtml(r.drName || '')}</td>
         <td data-label="CR Account" class="px-3 py-2 text-xs text-slate-500">${escHtml(r.crCode || '')} ${escHtml(r.crName || '')}</td>
@@ -12827,6 +12869,19 @@ function renderRepeatableInner(container) {
             <label class="flex items-center gap-2 cursor-pointer">
               <input type="checkbox" id="repActive" checked class="w-4 h-4 accent-slate-700">
               <span class="text-sm text-slate-700">Active</span>
+            </label>
+          </div>
+          <div class="col-span-2 space-y-1.5">
+            <div class="text-xs text-slate-500">Transactions created from this template start as:</div>
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input type="checkbox" id="repPending" class="w-4 h-4 accent-amber-600">
+              <span class="text-sm text-slate-700">Pending Reconciliation</span>
+              <span class="text-xs text-slate-400">(posted, still to check)</span>
+            </label>
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input type="checkbox" id="repPendingPosting" class="w-4 h-4 accent-orange-600">
+              <span class="text-sm text-slate-700">Pending Posting</span>
+              <span class="text-xs text-slate-400">(not counted until you untick it)</span>
             </label>
           </div>
         </div>
@@ -13162,9 +13217,20 @@ function repShowAdd() {
   document.getElementById('repDay').value       = '';
   document.getElementById('repNotes').value     = '';
   document.getElementById('repActive').checked  = true;
+  document.getElementById('repPending').checked = false;
+  document.getElementById('repPendingPosting').checked = false;
   _repLoadPickers('', '');
   _repClearErr();
   document.getElementById('repModal').style.display = 'flex';
+}
+
+// Small tags on a template row showing which pending flags its
+// transactions start with.
+function _repFlagBadges(r) {
+  let h = '';
+  if (r.isPending) h += ' <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-700 whitespace-nowrap" title="Transactions start as Pending Reconciliation">Pending Recon.</span>';
+  if (r.isPendingPosting) h += ' <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-orange-100 text-orange-700 whitespace-nowrap" title="Transactions start as Pending Posting (not counted until unticked)">Pending Posting</span>';
+  return h;
 }
 
 function repShowEdit(id) {
@@ -13179,6 +13245,8 @@ function repShowEdit(id) {
   document.getElementById('repDay').value       = r.dayOfMonth || '';
   document.getElementById('repNotes').value     = r.notes || '';
   document.getElementById('repActive').checked  = r.status === 'ACTIVE';
+  document.getElementById('repPending').checked = !!r.isPending;
+  document.getElementById('repPendingPosting').checked = !!r.isPendingPosting;
   _repLoadPickers(r.drAccountId, r.crAccountId);
   _repClearErr();
   document.getElementById('repModal').style.display = 'flex';
@@ -13202,6 +13270,8 @@ function repSave() {
   const notes    = document.getElementById('repNotes').value.trim() || null;
   const active   = document.getElementById('repActive').checked ? 'ACTIVE' : 'DISABLED';
   const tType    = document.getElementById('repType')?.value || 'Undefined';
+  const isPend   = document.getElementById('repPending')?.checked ? 1 : 0;
+  const isPendPost = document.getElementById('repPendingPosting')?.checked ? 1 : 0;
   const drId     = acctPickerGetValue('repDrAcct');
   const crId     = acctPickerGetValue('repCrAcct');
 
@@ -13223,17 +13293,17 @@ function repSave() {
       db.run(
         `UPDATE RepeatableTransaction SET
          name=?, description=?, amount=?, dayOfMonth=?, drAccountId=?, crAccountId=?,
-         notes=?, isAutoGenerate=0, status=?, templateType=?, updatedAt=?
+         notes=?, isAutoGenerate=0, status=?, templateType=?, isPending=?, isPendingPosting=?, updatedAt=?
          WHERE id=?`,
-        [name, desc, amt, domVal, drId, crId, notes||null, active, tType, now, id]
+        [name, desc, amt, domVal, drId, crId, notes||null, active, tType, isPend, isPendPost, now, id]
       );
     } else {
       db.run(
         `INSERT INTO RepeatableTransaction
          (id,name,description,amount,dayOfMonth,drAccountId,crAccountId,
-          notes,isAutoGenerate,status,templateType,createdAt,updatedAt)
-         VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?)`,
-        [genId(), name, desc, amt, domVal, drId, crId, notes||null, active, tType, now, now]
+          notes,isAutoGenerate,status,templateType,isPending,isPendingPosting,createdAt,updatedAt)
+         VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)`,
+        [genId(), name, desc, amt, domVal, drId, crId, notes||null, active, tType, isPend, isPendPost, now, now]
       );
     }
     syncAfterWrite();
@@ -13323,6 +13393,14 @@ function repPlay(id) {
           <label style="display:block;font-size:0.75rem;color:#64748b;margin-bottom:0.25rem">Notes</label>
           <input id="rpNotes" type="text" value="${escHtml(r.notes || '')}" style="${IC}">
         </div>
+        <label style="grid-column:1/-1;display:flex;align-items:center;gap:0.5rem;cursor:pointer;font-size:0.875rem;color:#334155">
+          <input id="rpPending" type="checkbox" ${r.isPending ? 'checked' : ''} style="width:1rem;height:1rem;accent-color:#d97706">
+          Pending Reconciliation <span style="font-size:0.75rem;color:#94a3b8">(posted, still to check)</span>
+        </label>
+        <label style="grid-column:1/-1;display:flex;align-items:center;gap:0.5rem;cursor:pointer;font-size:0.875rem;color:#334155">
+          <input id="rpPendingPosting" type="checkbox" ${r.isPendingPosting ? 'checked' : ''} style="width:1rem;height:1rem;accent-color:#ea580c">
+          Pending Posting <span style="font-size:0.75rem;color:#94a3b8">(not counted until you untick it)</span>
+        </label>
       </div>
       <p id="rpErr" style="display:none;font-size:0.75rem;color:#dc2626;margin:0"></p>
       <div style="display:flex;gap:0.75rem">
@@ -13350,6 +13428,8 @@ function repPlaySave() {
   const drId  = acctPickerGetValue('rpDr');
   const crId  = acctPickerGetValue('rpCr');
   const notes = document.getElementById('rpNotes')?.value?.trim() || null;
+  const isPend = document.getElementById('rpPending')?.checked ? 1 : 0;
+  const isPendPost = document.getElementById('rpPendingPosting')?.checked ? 1 : 0;
 
   const showErr = msg => {
     const e = document.getElementById('rpErr');
@@ -13372,16 +13452,16 @@ function repPlaySave() {
     if (isFuture) {
       db.run(
         `INSERT INTO FutureTransaction
-         (id,trxDate,period,description,amount,drAccountId,crAccountId,notes,importSource,createdAt,updatedAt)
-         VALUES (?,?,?,?,?,?,?,?,'Repeatable',?,?)`,
-        [txId, trxDate, period, desc, amt, drId, crId, notes||null, now, now]
+         (id,trxDate,period,description,amount,drAccountId,crAccountId,notes,importSource,isPending,isPendingPosting,createdAt,updatedAt)
+         VALUES (?,?,?,?,?,?,?,?,'Repeatable',?,?,?,?)`,
+        [txId, trxDate, period, desc, amt, drId, crId, notes||null, isPend, isPendPost, now, now]
       );
     } else {
       db.run(
         `INSERT INTO "Transaction"
-         (id,trxDate,period,description,amount,drAccountId,crAccountId,notes,isReconciled,importSource,createdAt,updatedAt)
-         VALUES (?,?,?,?,?,?,?,?,0,'Repeatable',?,?)`,
-        [txId, trxDate, period, desc, amt, drId, crId, notes||null, now, now]
+         (id,trxDate,period,description,amount,drAccountId,crAccountId,notes,isReconciled,importSource,isPending,isPendingPosting,createdAt,updatedAt)
+         VALUES (?,?,?,?,?,?,?,?,0,'Repeatable',?,?,?,?)`,
+        [txId, trxDate, period, desc, amt, drId, crId, notes||null, isPend, isPendPost, now, now]
       );
     }
     syncAfterWrite();
