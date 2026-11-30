@@ -1,0 +1,13 @@
+{
+  "name": "finapp-e2e",
+  "private": true,
+  "description": "Headless user journeys for FinApp, run by the scheduled reviewer. Not part of the live app.",
+  "scripts": {
+    "journeys": "node run.cjs"
+  },
+  "dependencies": {
+    "@tailwindcss/browser": "4.1.11",
+    "chart.js": "4.4.0",
+    "sql.js": "1.10.2"
+  }
+}

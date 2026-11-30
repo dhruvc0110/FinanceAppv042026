@@ -2,4 +2,6 @@
 .DS_Store
 
 # Claude Code per-project state (sessions, cache, plugin scratch)
-.claude/
+.claude/*
+# ...except the scheduled reviewer's definition
+!.claude/agents/
