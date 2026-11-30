@@ -2,6 +2,7 @@
 .DS_Store
 
 # Claude Code per-project state (sessions, cache, plugin scratch)
+# Ignored, except shared skills and agents, which are part of the project.
 .claude/*
-# ...except the scheduled reviewer's definition
+!.claude/skills/
 !.claude/agents/
