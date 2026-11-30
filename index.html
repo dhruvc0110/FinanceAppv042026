@@ -2553,14 +2553,114 @@ function _pillInitDrag() {
   handle.addEventListener('pointercancel', end);
 }
 
+// The New / Edit Transaction modal. Rendered inside the Transactions page,
+// and also mounted on its own over Account Inquiry by the pill's
+// "New transaction" button (see txOpenNewFromPill), so the inquiry stays
+// in the background and refreshes after Save.
+function _txFormModalHtml(ic) {
+  return `
+    <!-- Transaction Form Modal (shared by New and Edit) -->
+    <div id="txFormModal" style="display:none"
+      onclick="if(event.target===this)txHideForm()"
+      class="fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-50 p-4">
+      <div class="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 id="txFormTitle" class="text-base font-semibold text-slate-900">New Transaction</h2>
+          <button onclick="txHideForm()" class="text-slate-400 hover:text-slate-700 text-xl leading-none">&times;</button>
+        </div>
+        <input type="hidden" id="txFormEditId" value="">
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">Date</label>
+            <input id="txFormDate" type="date" class="${ic}">
+          </div>
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">Amount</label>
+            <input id="txFormAmt" type="number" step="0.01" placeholder="0.00" class="${ic}">
+          </div>
+          <div class="col-span-2">
+            <label class="block text-xs text-slate-500 mb-1">Description</label>
+            <input id="txFormDesc" type="text" placeholder="Description" class="${ic}">
+          </div>
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">DR Account</label>
+            ${acctPickerHtml('formDrAcct', '', 'Search DR account\u2026', { subPickerId: 'formDrSub' })}
+            ${subPickerHtml('formDrSub', '', 'formDrAcct', '')}
+          </div>
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">CR Account</label>
+            ${acctPickerHtml('formCrAcct', '', 'Search CR account\u2026', { subPickerId: 'formCrSub' })}
+            ${subPickerHtml('formCrSub', '', 'formCrAcct', '')}
+          </div>
+          <div class="col-span-2">
+            <label class="block text-xs text-slate-500 mb-1">Notes <span class="text-slate-400">(optional)</span></label>
+            <input id="txFormNotes" type="text" placeholder="Optional" class="${ic}">
+          </div>
+          <div class="col-span-2">
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input id="txFormPending" type="checkbox" class="w-4 h-4 accent-slate-700">
+              <span class="text-sm text-slate-700">Pending Reconciliation</span>
+              <span class="text-xs text-slate-400">(posted, still to check &mdash; e.g. restaurant charge before tip)</span>
+            </label>
+          </div>
+          <div class="col-span-2" id="txFormPostingWrap">
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input id="txFormPendingPosting" type="checkbox" class="w-4 h-4 accent-orange-600">
+              <span class="text-sm text-slate-700">Pending Posting</span>
+              <span class="text-xs text-slate-400">(not counted in balances or reports until you untick it)</span>
+            </label>
+          </div>
+        </div>
+        <p id="txFormErr" style="display:none" class="text-xs text-red-500"></p>
+        <div class="flex gap-3 pt-1">
+          <button onclick="txSaveForm()"
+            class="flex-1 bg-slate-900 text-white py-2 rounded-lg text-sm font-medium hover:bg-slate-700 transition">
+            Save Transaction
+          </button>
+          <button onclick="txHideForm()"
+            class="px-4 border border-slate-300 rounded-lg text-sm text-slate-600 hover:bg-slate-50 transition">
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>`;
+}
+
 // Pill middle button: jump to the Transactions sub-tab (where the New
 // Transaction modal lives) from any page, then open the form.
 function txOpenNewFromPill() {
+  // On Account Inquiry, keep the inquiry on screen: open the form over it,
+  // and refresh the inquiry after Save so the new transaction shows straight away.
+  if (_onAccountInquiry()) { _txOpenFormOverlay(); return; }
   navigate('transactions');
   if (typeof _txComboTab !== 'undefined' && _txComboTab !== 'transactions') {
     txComboSetTab('transactions');
   }
   txShowNewForm();
+}
+
+function _onAccountInquiry() {
+  return currentPage === 'account-inquiry' ||
+    (currentPage === 'account-tracker' && typeof _atTab !== 'undefined' && _atTab === 'account-inquiry');
+}
+
+// Mount the transaction form by itself (no Transactions page behind it).
+function _txOpenFormOverlay() {
+  _txRemoveFormOverlay();
+  window._acctPickerAccounts = query("SELECT id,code,name,hasSubAccounts FROM Account WHERE isActive=1 ORDER BY code ASC");
+  const subs = query("SELECT id,accountId,code,name FROM SubAccount WHERE isActive=1 ORDER BY name ASC");
+  window._txSubs = {};
+  subs.forEach(x => { (window._txSubs[x.accountId] = window._txSubs[x.accountId] || []).push(x); });
+  const ic = 'w-full border border-slate-300 rounded px-2 py-1.5 text-sm text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400';
+  const host = document.createElement('div');
+  host.id = 'txFormOverlayHost';
+  host.innerHTML = _txFormModalHtml(ic);
+  document.body.appendChild(host);
+  _txSaveToFuture = false;
+  txShowNewForm();
+}
+function _txRemoveFormOverlay() {
+  document.getElementById('txFormOverlayHost')?.remove();
 }
 
 // ════════════════════════════════════════════════════════════
@@ -2599,6 +2699,7 @@ function buildBalanceMap(periods) {
 // NAVIGATION
 // ════════════════════════════════════════════════════════════
 function navigate(page) {
+  if (typeof _txRemoveFormOverlay === "function") _txRemoveFormOverlay();
   if (page === 'reports') page = 'ask';   // Reports now lives inside Ask
   if (typeof _askUndock === 'function') _askUndock();
   currentPage = page;
@@ -4199,71 +4300,7 @@ function _renderTxPage(container) {
 
     </div>
 
-    <!-- Transaction Form Modal (shared by New and Edit) -->
-    <div id="txFormModal" style="display:none"
-      onclick="if(event.target===this)txHideForm()"
-      class="fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-50 p-4">
-      <div class="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 space-y-4">
-        <div class="flex items-center justify-between">
-          <h2 id="txFormTitle" class="text-base font-semibold text-slate-900">New Transaction</h2>
-          <button onclick="txHideForm()" class="text-slate-400 hover:text-slate-700 text-xl leading-none">&times;</button>
-        </div>
-        <input type="hidden" id="txFormEditId" value="">
-        <div class="grid grid-cols-2 gap-4">
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">Date</label>
-            <input id="txFormDate" type="date" class="${ic}">
-          </div>
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">Amount</label>
-            <input id="txFormAmt" type="number" step="0.01" placeholder="0.00" class="${ic}">
-          </div>
-          <div class="col-span-2">
-            <label class="block text-xs text-slate-500 mb-1">Description</label>
-            <input id="txFormDesc" type="text" placeholder="Description" class="${ic}">
-          </div>
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">DR Account</label>
-            ${acctPickerHtml('formDrAcct', '', 'Search DR account\u2026', { subPickerId: 'formDrSub' })}
-            ${subPickerHtml('formDrSub', '', 'formDrAcct', '')}
-          </div>
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">CR Account</label>
-            ${acctPickerHtml('formCrAcct', '', 'Search CR account\u2026', { subPickerId: 'formCrSub' })}
-            ${subPickerHtml('formCrSub', '', 'formCrAcct', '')}
-          </div>
-          <div class="col-span-2">
-            <label class="block text-xs text-slate-500 mb-1">Notes <span class="text-slate-400">(optional)</span></label>
-            <input id="txFormNotes" type="text" placeholder="Optional" class="${ic}">
-          </div>
-          <div class="col-span-2">
-            <label class="flex items-center gap-2 cursor-pointer select-none">
-              <input id="txFormPending" type="checkbox" class="w-4 h-4 accent-slate-700">
-              <span class="text-sm text-slate-700">Pending Reconciliation</span>
-              <span class="text-xs text-slate-400">(posted, still to check &mdash; e.g. restaurant charge before tip)</span>
-            </label>
-          </div>
-          <div class="col-span-2" id="txFormPostingWrap">
-            <label class="flex items-center gap-2 cursor-pointer select-none">
-              <input id="txFormPendingPosting" type="checkbox" class="w-4 h-4 accent-orange-600">
-              <span class="text-sm text-slate-700">Pending Posting</span>
-              <span class="text-xs text-slate-400">(not counted in balances or reports until you untick it)</span>
-            </label>
-          </div>
-        </div>
-        <p id="txFormErr" style="display:none" class="text-xs text-red-500"></p>
-        <div class="flex gap-3 pt-1">
-          <button onclick="txSaveForm()"
-            class="flex-1 bg-slate-900 text-white py-2 rounded-lg text-sm font-medium hover:bg-slate-700 transition">
-            Save Transaction
-          </button>
-          <button onclick="txHideForm()"
-            class="px-4 border border-slate-300 rounded-lg text-sm text-slate-600 hover:bg-slate-50 transition">
-            Cancel
-          </button>
-        </div>
-      </div>
-    </div>
+    ${_txFormModalHtml(ic)}
 
     <!-- Refund / Return Modal -->
     <div id="txRefundModal" style="display:none"
@@ -4820,6 +4857,7 @@ function txHideForm() {
   const m = document.getElementById('txFormModal');
   if (m) m.style.display = 'none';
   _txClearFormErr();
+  _txRemoveFormOverlay();
 }
 
 function _txClearFormErr() {
@@ -4890,10 +4928,15 @@ function txSaveForm() {
         );
       }
     }
+    const fromOverlay = !!document.getElementById('txFormOverlayHost');
     txHideForm();
     syncAfterWrite();
     // Re-render the correct page
-    if (currentPage === 'future-transactions') { ftPage = 0; _renderFTPage(); }
+    if (fromOverlay) {
+      if (_onAccountInquiry()) _renderAIPage();
+      showToast(date > localYmd() ? 'Saved to Future Transactions' : 'Transaction added');
+    }
+    else if (currentPage === 'future-transactions') { ftPage = 0; _renderFTPage(); }
     else { txPage = 0; _renderTxPage(); }
   } catch(e) { showErr('Error: ' + e.message); }
 }
