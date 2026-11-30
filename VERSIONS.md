@@ -18,6 +18,7 @@ so you don't have to hunt through the history to find them.
 | `snapshot/2026-11-23b` | Live version from 23 Nov 2026 (Reports folded into Ask). Last version before Ask could read investments. |
 | `snapshot/2026-11-23c` | Live version from 23 Nov 2026 (Ask reads investments, ROI and gains). Last version before Proj to Close was renamed Pending to Close, got a revert button, and Projected to Close was added to the P&L. |
 | `snapshot/2026-11-30` | Live version from 30 Nov 2026 (Pending to Close revert, Projected to Close). Last version before Pending was renamed Pending Reconciliation and Pending Posting was added. |
+| `snapshot/2026-11-30b` | Live version from 30 Nov 2026 evening (Pending Reconciliation, Pending Posting, Dashboard tiles). Last version before the pending boxes were added to Repeatable templates and Future Transactions. |
 
 Before each new change goes live, a new snapshot of the current live version
 is made first and added to this table.
