@@ -10453,7 +10453,7 @@ function _renderFTPage(container) {
       t.drAccountId, da.name AS drName,
       t.crAccountId, ca.name AS crName,
       t.drSubId, ds.name AS drSubName,
-      t.crSubId, cs.name AS crSubName, t.notes, t.createdAt
+      t.crSubId, cs.name AS crSubName, t.notes, t.createdAt, t.isPending, t.isPendingPosting
     FROM FutureTransaction t
     LEFT JOIN Account da ON t.drAccountId=da.id
     LEFT JOIN Account ca ON t.crAccountId=ca.id
@@ -10473,7 +10473,7 @@ function _renderFTPage(container) {
     return `<tr class="border-t border-slate-100 hover:bg-slate-50 group">
       <td data-label="Date" class="px-3 py-2 text-sm text-slate-600 whitespace-nowrap">${fmtDate(r.trxDate)}</td>
       <td data-label="Created" class="tablet-hide px-3 py-2 text-sm text-slate-400 whitespace-nowrap">${fmtStamp(r.createdAt)}</td>
-      <td data-label="Description" class="px-3 py-2 text-sm text-slate-800 max-w-xs truncate">${escHtml(r.description)}</td>
+      <td data-label="Description" class="px-3 py-2 text-sm text-slate-800 max-w-xs truncate">${escHtml(r.description)}${_repFlagBadges(r)}</td>
       <td data-label="Amount" class="px-3 py-2 text-sm font-medium text-slate-800 text-right whitespace-nowrap">${fmtCurrency(r.amount,2)}</td>
       <td data-label="DR Account" class="px-3 py-2 text-sm text-slate-600 max-w-[150px] truncate" title="${drLabel}">${drLabel}</td>
       <td data-label="CR Account" class="px-3 py-2 text-sm text-slate-600 max-w-[150px] truncate" title="${crLabel}">${crLabel}</td>
@@ -10596,6 +10596,20 @@ function _renderFTPage(container) {
             <label class="block text-xs text-slate-500 mb-1">Notes <span class="text-slate-400">(optional)</span></label>
             <input id="txFormNotes" type="text" placeholder="Optional" class="${ic}">
           </div>
+          <div class="col-span-2">
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input id="txFormPending" type="checkbox" class="w-4 h-4 accent-slate-700">
+              <span class="text-sm text-slate-700">Pending Reconciliation</span>
+              <span class="text-xs text-slate-400">(posted, still to check)</span>
+            </label>
+          </div>
+          <div class="col-span-2">
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input id="txFormPendingPosting" type="checkbox" class="w-4 h-4 accent-orange-600">
+              <span class="text-sm text-slate-700">Pending Posting</span>
+              <span class="text-xs text-slate-400">(when it posts, keep it out of balances and reports until you untick it)</span>
+            </label>
+          </div>
         </div>
         <p id="txFormErr" style="display:none" class="text-xs text-red-500"></p>
         <div class="flex gap-3 pt-1">
@@ -10633,6 +10647,8 @@ function ftNextPage(tot)        { if(ftPage<tot-1){ftPage++;_renderFTPage();} }
 function ftShowNewForm() {
   _txSaveToFuture = true;
   document.getElementById('txFormTitle').textContent = 'New Future Transaction';
+  { const pc = document.getElementById('txFormPending'); if (pc) pc.checked = false; }
+  { const pp = document.getElementById('txFormPendingPosting'); if (pp) pp.checked = false; }
   document.getElementById('txFormEditId').value = '';
   document.getElementById('txFormDate').value   = '';
   document.getElementById('txFormAmt').value    = '';
