@@ -177,3 +177,10 @@ Only valid when the cached content is ≥ 1024 tokens. Small prompts (matcher, n
 **Note for next time:** The fresh `_initCoreSchema` is NOT a faithful model of the user's real DB — the live finance.sqlite was created from an older/stricter schema with **extra CHECK constraints and columns**. Before writing to an existing table: (a) never assume a column exists — add a migration ALTER; (b) never write a novel value into a constrained column (`role`, `type`, possibly `importSource`) — add a new column or use an allowed value; (c) there are NO EQUITY accounts — represent owner's-equity/offset needs via an EXCLUDED income/expense account; (d) the sandbox won't catch these because it builds tables from `_initCoreSchema` — to reproduce, recreate the specific table WITH its real CHECK constraints before testing; (e) wrap multi-statement writes in BEGIN/COMMIT/ROLLBACK so a constraint failure mid-sequence doesn't leave partial rows.
 
 ---
+
+## Pending Posting rows silently missing from a new screen
+
+**Symptom:** a transaction marked Pending Posting does not show up in some new list or lookup by id.
+**Why:** every SELECT through `query()`/`queryVal()` that names `"Transaction"` is rewritten to posted rows only (`_txReadSql`). This is intended for balances and reports.
+**Fix:** if the screen must show unposted rows too (a list the user manages, an edit/lookup by id), start the SQL with `TX_ALL` (or put `/*ALL_TX*/` anywhere in it). Writes via `db.run` are never rewritten.
+
