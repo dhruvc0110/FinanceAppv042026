@@ -1262,7 +1262,7 @@ function _updateSidebarTxCount() {
   const el = document.getElementById('sidebarTxCount');
   if (!el || !db) return;
   try {
-    const n = queryVal('SELECT COUNT(*) FROM "Transaction"') || 0;
+    const n = queryVal(TX_ALL + 'SELECT COUNT(*) FROM "Transaction"') || 0;
     el.textContent = n.toLocaleString() + ' transactions';
   } catch(e) {}
 }
@@ -2046,13 +2046,25 @@ function startApp() {
     db.run(`ALTER TABLE "Transaction" ADD COLUMN importSource TEXT`);
   } catch(e) { /* column already exists — safe to ignore */ }
 
-  // Ensure isPending column exists on Transaction. Used to flag partially-
-  // posted transactions (e.g. restaurant charge before tip arrives).
+  // Ensure isPending column exists on Transaction. Shown in the UI as
+  // "Pending Reconciliation": the row is posted and counts everywhere, but
+  // still needs checking (e.g. restaurant charge before the tip arrives).
+  // The column keeps its old name so older app versions still read it.
   // Replaces the Reconciled column in the UI; reconciled data is kept in the
   // DB but no longer surfaced.
   try {
     db.run(`ALTER TABLE "Transaction" ADD COLUMN isPending INTEGER NOT NULL DEFAULT 0`);
   } catch(e) { /* column already exists — safe to ignore */ }
+
+  // Ensure isPendingPosting column exists on Transaction ("Pending Posting").
+  // A row with it set is NOT posted: it is left out of every balance, report,
+  // P&L, budget, chart and Ask answer until the user unticks it. It stays
+  // visible in the Transactions list (with a "Not posted" marker) and on the
+  // Dashboard's Pending Posting tile. See _txReadSql() for how reads skip it.
+  try {
+    db.run(`ALTER TABLE "Transaction" ADD COLUMN isPendingPosting INTEGER NOT NULL DEFAULT 0`);
+  } catch(e) { /* column already exists — safe to ignore */ }
+  _txPostingFilterOn = true;
 
   // Ensure linkedTxId column exists on Transaction (migration for existing DBs).
   // Used by the Refund flow as the authoritative parent pointer (refund row →
@@ -2279,9 +2291,30 @@ function startApp() {
 // ════════════════════════════════════════════════════════════
 // SQL HELPERS
 // ════════════════════════════════════════════════════════════
+// ── Pending Posting: reads only see posted transactions ──────
+// Every read (SELECT/WITH) that names the "Transaction" table is rewritten
+// so the table only holds posted rows, i.e. rows whose isPendingPosting is
+// not set. This keeps balances, P&L, budgets, charts, reports and Ask
+// consistent without touching each of the ~100 queries one by one, and new
+// queries get it for free. Writes (db.run) are never rewritten.
+// A read that must see unposted rows too (the Transactions list, edit form,
+// link/refund modals, duplicate scan, the Dashboard's Pending Posting tile)
+// starts with the marker /*ALL_TX*/.
+// Off until the startApp migration has added the column, so early reads
+// on an old file never reference a missing column.
+let _txPostingFilterOn = false;
+const TX_ALL = '/*ALL_TX*/ ';
+function _txReadSql(sql) {
+  if (!_txPostingFilterOn || typeof sql !== 'string') return sql;
+  if (sql.indexOf('"Transaction"') < 0 || sql.indexOf('/*ALL_TX*/') >= 0) return sql;
+  if (!/^\s*(\/\*[\s\S]*?\*\/\s*)*(SELECT|WITH)\b/i.test(sql)) return sql;
+  return sql.replace(/"Transaction"/g,
+    '(SELECT * FROM main."Transaction" WHERE COALESCE(isPendingPosting,0)=0)');
+}
+
 function query(sql, params) {
   try {
-    const res = db.exec(sql, params);
+    const res = db.exec(_txReadSql(sql), params);
     if (!res || !res.length) return [];
     const { columns, values } = res[0];
     return values.map(row => Object.fromEntries(columns.map((c, i) => [c, row[i]])));
@@ -2293,7 +2326,7 @@ function query(sql, params) {
 
 function queryVal(sql, params) {
   try {
-    const res = db.exec(sql, params);
+    const res = db.exec(_txReadSql(sql), params);
     if (!res || !res.length) return null;
     return res[0].values[0][0];
   } catch (e) { return null; }
@@ -3247,7 +3280,8 @@ function _renderDashboard(container) {
   const mtdNet   = mtdIncome - mtdExpense;
   const ytdNet   = ytdIncome - ytdExpense;
   const upcoming = queryVal('SELECT COUNT(*) FROM FutureTransaction') || 0;
-  const pendingCount = queryVal('SELECT COUNT(*) FROM "Transaction" WHERE COALESCE(isPending,0)=1') || 0;
+  const pendingCount = queryVal(TX_ALL + 'SELECT COUNT(*) FROM "Transaction" WHERE COALESCE(isPending,0)=1') || 0;
+  const postingCount = queryVal(TX_ALL + 'SELECT COUNT(*) FROM "Transaction" WHERE COALESCE(isPendingPosting,0)=1') || 0;
 
   let tilePrefs = {};
   try {
@@ -3272,7 +3306,8 @@ function _renderDashboard(container) {
     { key: 'MTD Net',           val: mtdNet,           label: 'MTD Net',                color: mtdNet >= 0 ? 'text-green-700' : 'text-red-600' },
     { key: 'YTD Net',           val: ytdNet,           label: 'YTD Net',                color: ytdNet >= 0 ? 'text-green-700' : 'text-red-600' },
     { key: 'Upcoming',          val: upcoming,         label: 'Upcoming Transactions',  color: 'text-slate-800', isCount: true, nav: 'future-transactions' },
-    { key: 'Pending',           val: pendingCount,     label: 'Pending Transactions',   color: pendingCount > 0 ? 'text-amber-600' : 'text-slate-800', isCount: true, pendingTx: true },
+    { key: 'Pending',           val: pendingCount,     label: 'Pending Reconciliation', color: pendingCount > 0 ? 'text-amber-600' : 'text-slate-800', isCount: true, pendingTx: 'recon' },
+    { key: 'Pending Posting',   val: postingCount,     label: 'Pending Posting',        color: postingCount > 0 ? 'text-orange-600' : 'text-slate-800', isCount: true, pendingTx: 'posting' },
   ].filter(t => tilePrefs[t.key] !== false);
 
   const isOpen = k => _dashTileOpenKey === k;
@@ -3455,7 +3490,8 @@ function _dashGetTiles() {
   const ytdMap=buildBalanceMap(ytd);let ytdIncome=0,ytdExpense=0;
   for(const a of Object.values(ytdMap)){if(a.type==='INCOME')ytdIncome+=a.balance;if(a.type==='EXPENSE')ytdExpense+=a.balance;}
   const upcoming=queryVal('SELECT COUNT(*) FROM FutureTransaction')||0;
-  const pendingCount=queryVal('SELECT COUNT(*) FROM "Transaction" WHERE COALESCE(isPending,0)=1')||0;
+  const pendingCount=queryVal(TX_ALL+'SELECT COUNT(*) FROM "Transaction" WHERE COALESCE(isPending,0)=1')||0;
+  const postingCount=queryVal(TX_ALL+'SELECT COUNT(*) FROM "Transaction" WHERE COALESCE(isPendingPosting,0)=1')||0;
   let tilePrefs={};
   try{const u=query('SELECT preferences FROM User LIMIT 1')[0];if(u&&u.preferences){const p=typeof u.preferences==='string'?JSON.parse(u.preferences):u.preferences;tilePrefs=p.dashboardTiles||{};}}catch(e){}
   return [
@@ -3472,7 +3508,8 @@ function _dashGetTiles() {
     {key:'MTD Net',val:mtdIncome-mtdExpense,label:'MTD Net'},
     {key:'YTD Net',val:ytdIncome-ytdExpense,label:'YTD Net'},
     {key:'Upcoming',val:upcoming,label:'Upcoming Transactions',isCount:true,nav:'future-transactions'},
-    {key:'Pending',val:pendingCount,label:'Pending Transactions',isCount:true,pendingTx:true},
+    {key:'Pending',val:pendingCount,label:'Pending Reconciliation',isCount:true,pendingTx:'recon'},
+    {key:'Pending Posting',val:postingCount,label:'Pending Posting',isCount:true,pendingTx:'posting'},
   ].filter(t=>tilePrefs[t.key]!==false);
 }
 
@@ -3553,32 +3590,43 @@ function _dashInjectTileDetail(key, tiles) {
         <tbody>${rows || '<tr><td colspan="5" class="px-3 py-4 text-center text-sm text-slate-400">No transactions</td></tr>'}</tbody>
       </table></div>`;
   } else if (tile.pendingTx) {
-    // Pending transactions — list with row actions + total
-    const txs = query(`
+    // Pending Reconciliation / Pending Posting — list with row actions + total.
+    // Both read every row (TX_ALL), posted or not, so nothing goes missing.
+    const isPosting = tile.pendingTx === 'posting';
+    const col = isPosting ? 'isPendingPosting' : 'isPending';
+    const txs = query(`${TX_ALL}
       SELECT t.id, t.trxDate, t.description, t.amount,
              da.name AS drName, ca.name AS crName
       FROM "Transaction" t
       LEFT JOIN Account da ON t.drAccountId = da.id
       LEFT JOIN Account ca ON t.crAccountId = ca.id
-      WHERE COALESCE(t.isPending, 0) = 1
+      WHERE COALESCE(t.${col}, 0) = 1
       ORDER BY t.trxDate DESC LIMIT 100`);
     const total = txs.reduce((s, t) => s + (+t.amount || 0), 0);
+    const postBtn = id => isPosting
+      ? `<button onclick="txTogglePendingPosting('${id}', false)" title="Post it now: it starts counting in balances and reports"
+          style="font-size:0.65rem;padding:0.125rem 0.375rem;border:1px solid #ea580c;background:#fff7ed;color:#c2410c;border-radius:0.25rem;cursor:pointer;margin-right:0.125rem;">Post</button>`
+      : '';
     const rows = txs.map(t => `<tr class="border-t border-slate-100 hover:bg-slate-50">
       <td class="px-3 py-1.5 text-sm text-slate-500 whitespace-nowrap">${fmtDate(t.trxDate)}</td>
       <td class="px-3 py-1.5 text-sm text-slate-700">${escHtml(t.description)}</td>
       <td class="px-3 py-1.5 text-sm font-medium text-right text-slate-800 whitespace-nowrap">${fmtCurrency(t.amount, 2)}</td>
       <td class="px-3 py-1.5 text-xs text-slate-500">${escHtml(t.drName || '')}</td>
       <td class="px-3 py-1.5 text-xs text-slate-500">${escHtml(t.crName || '')}</td>
-      <td class="px-3 py-1.5 text-right whitespace-nowrap">${_txRowActionsHtml(t.id)}</td>
+      <td class="px-3 py-1.5 text-right whitespace-nowrap">${postBtn(t.id)}${_txRowActionsHtml(t.id)}</td>
     </tr>`).join('');
+    const openFilter = isPosting ? `{posting:'yes'}, 'Pending Posting'` : `{pending:'yes'}, 'Pending Reconciliation'`;
+    const emptyMsg = isPosting
+      ? 'Nothing waiting to post. Tick Pending Posting on a transaction to keep it out of balances and reports until you are ready.'
+      : 'Nothing pending reconciliation. Tick Pending Reconciliation on a transaction to track charges you still need to check.';
     det.innerHTML = `
       <div class="flex items-center justify-between px-4 py-2.5 bg-amber-50 border-b border-amber-200">
         <div>
           <span class="text-sm font-semibold text-slate-800">${escHtml(heading)}</span>
-          <span class="text-xs text-slate-500 ml-2">${txs.length} tx · ${fmtCurrency(total, 2)} total</span>
+          <span class="text-xs text-slate-500 ml-2">${txs.length} tx · ${fmtCurrency(total, 2)} total${isPosting ? ' · not in balances yet' : ''}</span>
         </div>
         <div class="flex items-center gap-2">
-          <button onclick="txOpenFiltered({pending:'yes'}, 'Pending transactions')"
+          <button onclick="txOpenFiltered(${openFilter})"
             class="text-xs px-2 py-1 bg-slate-900 text-white rounded hover:bg-slate-700">Open in Transactions</button>
           <button onclick="_dashTileOpenKey=null;document.getElementById('dashTileDetail').style.display='none'"
             class="text-slate-400 hover:text-slate-700 text-xl">&times;</button>
@@ -3593,7 +3641,7 @@ function _dashInjectTileDetail(key, tiles) {
           <th class="px-3 py-2 text-left text-xs text-slate-400 uppercase">CR</th>
           <th class="px-3 py-2 text-right text-xs text-slate-400 uppercase">Actions</th>
         </tr></thead>
-        <tbody>${rows || '<tr><td colspan="6" class="px-3 py-4 text-center text-sm text-slate-400">No pending transactions. Mark a row Pending from any tx list to track partially-posted charges.</td></tr>'}</tbody>
+        <tbody>${rows || `<tr><td colspan="6" class="px-3 py-4 text-center text-sm text-slate-400">${emptyMsg}</td></tr>`}</tbody>
       </table></div>`;
   } else if (tile.nav) {
     // Navigate directly
@@ -3610,7 +3658,7 @@ function _dashInjectTileDetail(key, tiles) {
 
 // Page-level state — txF persists across re-renders (filters stay put);
 // txPage and txEditId reset on each fresh navigate('transactions').
-let txF      = { dateFrom:'', dateTo:'', drId:'', crId:'', desc:'', source:'', createdFrom:'', createdTo:'', pending:'' };
+let txF      = { dateFrom:'', dateTo:'', drId:'', crId:'', desc:'', source:'', createdFrom:'', createdTo:'', pending:'', posting:'' };
 let txPage   = 0;
 let txEditId = null;
 let txFiltersOpen = false;
@@ -3752,11 +3800,13 @@ function buildTxWhere(f) {
   if (f.createdTo)   parts.push(`t.createdAt < '${localDayStartIso(f.createdTo, 1)}'`);
   if (f.pending === 'yes') parts.push(`COALESCE(t.isPending,0) = 1`);
   if (f.pending === 'no')  parts.push(`COALESCE(t.isPending,0) = 0`);
+  if (f.posting === 'yes') parts.push(`COALESCE(t.isPendingPosting,0) = 1`);
+  if (f.posting === 'no')  parts.push(`COALESCE(t.isPendingPosting,0) = 0`);
   return parts.length ? 'WHERE ' + parts.join(' AND ') : '';
 }
 
 function _txActiveFilterCount() {
-  return [txF.dateFrom, txF.dateTo, txF.drId, txF.crId, txF.desc, txF.source, txF.createdFrom, txF.createdTo, txF.pending]
+  return [txF.dateFrom, txF.dateTo, txF.drId, txF.crId, txF.desc, txF.source, txF.createdFrom, txF.createdTo, txF.pending, txF.posting]
     .filter(Boolean).length;
 }
 
@@ -3816,17 +3866,17 @@ function _renderTxPage(container) {
   });
 
   const where = buildTxWhere(txF);
-  const total = queryVal(`SELECT COUNT(*) FROM "Transaction" t ${where}`) || 0;
+  const total = queryVal(`${TX_ALL}SELECT COUNT(*) FROM "Transaction" t ${where}`) || 0;
   const totalPages = Math.max(1, Math.ceil(total / TX_PAGE_SIZE));
   if (txPage >= totalPages) txPage = 0;
 
-  const rows = query(`
+  const rows = query(`${TX_ALL}
     SELECT t.id, t.trxDate, t.period, t.description, t.amount,
       t.drAccountId, da.name AS drName,
       t.crAccountId, ca.name AS crName,
       t.drSubId, ds.name AS drSubName,
       t.crSubId, cs.name AS crSubName,
-      t.notes, t.isReconciled, t.isPending, t.importSource, t.createdAt
+      t.notes, t.isReconciled, t.isPending, t.isPendingPosting, t.importSource, t.createdAt
     FROM "Transaction" t
     LEFT JOIN Account da ON t.drAccountId = da.id
     LEFT JOIN Account ca ON t.crAccountId = ca.id
@@ -3837,11 +3887,11 @@ function _renderTxPage(container) {
     LIMIT ${TX_PAGE_SIZE} OFFSET ${txPage * TX_PAGE_SIZE}
   `);
 
-  const grandTotal  = queryVal(`SELECT SUM(CAST(t.amount AS REAL)) FROM "Transaction" t ${where}`) || 0;
-  const periodTotals = query(`
+  const grandTotal  = queryVal(`${TX_ALL}SELECT SUM(CAST(t.amount AS REAL)) FROM "Transaction" t ${where}`) || 0;
+  const periodTotals = query(`${TX_ALL}
     SELECT t.period, COUNT(*) AS cnt, SUM(CAST(t.amount AS REAL)) AS tot
     FROM "Transaction" t ${where} GROUP BY t.period ORDER BY t.period DESC`);
-  const acctTotals = query(`
+  const acctTotals = query(`${TX_ALL}
     SELECT da.code, da.name, COUNT(*) AS cnt, SUM(CAST(t.amount AS REAL)) AS tot
     FROM "Transaction" t LEFT JOIN Account da ON t.drAccountId = da.id
     ${where} GROUP BY t.drAccountId ORDER BY SUM(CAST(t.amount AS REAL)) DESC LIMIT 15`);
@@ -3888,9 +3938,10 @@ function _renderTxPage(container) {
     const crLabel  = escHtml((r.crName || '') + (r.crSubName ? ' · ' + r.crSubName : ''));
     const isDup    = dupTxIds.has(r.id);
     const lkCount  = linkCounts[r.id] || 0;
+    const unposted = !!r.isPendingPosting;
 
     return `
-      <tr class="border-t border-slate-100 hover:bg-slate-50 group">
+      <tr class="border-t border-slate-100 ${unposted ? 'bg-amber-50/60 hover:bg-amber-50' : 'hover:bg-slate-50'} group">
         <td data-label="Select" class="px-3 py-2 text-center"><input type="checkbox" ${_txBulkSel.has(r.id) ? 'checked' : ''} onchange="txBulkToggle('${r.id}', this.checked)" class="w-4 h-4 cursor-pointer accent-slate-700"></td>
         <td data-label="Date" class="px-3 py-2 text-sm text-slate-600 whitespace-nowrap">${fmtDate(r.trxDate)}</td>
         <td data-label="Created" class="tablet-hide px-3 py-2 text-sm text-slate-400 whitespace-nowrap">${fmtStamp(r.createdAt)}</td>
@@ -3898,18 +3949,25 @@ function _renderTxPage(container) {
           <div class="flex items-center gap-1">
             ${isDup ? `<span onclick="navigate('duplicates')" title="Possible duplicate" class="text-orange-400 cursor-pointer flex-shrink-0">&#9873;</span>` : ''}
             <span class="truncate">${escHtml(r.description)}</span>
+            ${unposted ? _txNotPostedBadge(r.id) : ''}
           </div>
         </td>
-        <td data-label="Amount" class="px-3 py-2 text-sm font-medium text-slate-800 text-right whitespace-nowrap">${fmtCurrency(r.amount, 2)}</td>
+        <td data-label="Amount" class="px-3 py-2 text-sm font-medium ${unposted ? 'text-slate-400' : 'text-slate-800'} text-right whitespace-nowrap">${fmtCurrency(r.amount, 2)}</td>
         <td data-label="DR Account" class="px-3 py-2 text-sm text-slate-600 max-w-[150px] truncate" title="${drLabel}">${drLabel}</td>
         <td data-label="CR Account" class="px-3 py-2 text-sm text-slate-600 max-w-[150px] truncate" title="${crLabel}">${crLabel}</td>
         <td data-label="Notes" class="tablet-hide px-3 py-2 text-sm text-slate-400 max-w-[120px] truncate" title="${escHtml(r.notes||'')}">${escHtml(r.notes||'')}</td>
         <td data-label="Source" class="tablet-hide px-3 py-2 text-xs text-center whitespace-nowrap">${_txSourceBadge(r.importSource)}</td>
-        <td data-label="Pending" class="tablet-hide px-3 py-2 text-center">
+        <td data-label="Pending Reconciliation" class="tablet-hide px-3 py-2 text-center">
           <input type="checkbox" ${r.isPending ? 'checked' : ''}
             onchange="txTogglePending('${r.id}', this.checked)"
-            title="Mark as pending (partially posted — e.g. restaurant charge before tip)"
+            title="Pending Reconciliation: posted, but still to be checked (e.g. restaurant charge before tip)"
             class="w-4 h-4 cursor-pointer accent-amber-600">
+        </td>
+        <td data-label="Pending Posting" class="tablet-hide px-3 py-2 text-center">
+          <input type="checkbox" ${unposted ? 'checked' : ''}
+            onchange="txTogglePendingPosting('${r.id}', this.checked)"
+            title="Pending Posting: not counted in balances, P&amp;L or reports until you untick it"
+            class="w-4 h-4 cursor-pointer accent-orange-600">
         </td>
         <td data-label="Manage" class="px-3 py-2 text-center whitespace-nowrap">
           <div class="flex items-center justify-center gap-3">
@@ -4052,11 +4110,19 @@ function _renderTxPage(container) {
               </select>
             </div>
             <div>
-              <label class="block text-xs text-slate-500 mb-1">Pending</label>
+              <label class="block text-xs text-slate-500 mb-1">Pending Reconciliation</label>
               <select id="fPending" class="${ic}">
                 <option value="">All</option>
-                <option value="yes" ${txF.pending==='yes'?'selected':''}>Pending only</option>
-                <option value="no" ${txF.pending==='no'?'selected':''}>Posted only</option>
+                <option value="yes" ${txF.pending==='yes'?'selected':''}>Pending reconciliation only</option>
+                <option value="no" ${txF.pending==='no'?'selected':''}>Reconciled only</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs text-slate-500 mb-1">Pending Posting</label>
+              <select id="fPosting" class="${ic}">
+                <option value="">All</option>
+                <option value="yes" ${txF.posting==='yes'?'selected':''}>Not posted only</option>
+                <option value="no" ${txF.posting==='no'?'selected':''}>Posted only</option>
               </select>
             </div>
             <div class="flex items-end gap-2">
@@ -4090,14 +4156,15 @@ function _renderTxPage(container) {
                 ${_txSortTh('crName',      'CR Account')}
                 <th class="tablet-hide px-3 py-2.5 text-left text-xs font-semibold text-slate-500 uppercase tracking-wide">Notes</th>
                 <th class="tablet-hide px-3 py-2.5 text-center text-xs font-semibold text-slate-500 uppercase tracking-wide">Source</th>
-                <th class="tablet-hide px-3 py-2.5 text-center text-xs font-semibold text-slate-500 uppercase tracking-wide">Pending</th>
+                <th class="tablet-hide px-3 py-2.5 text-center text-xs font-semibold text-slate-500 uppercase tracking-wide" title="Pending Reconciliation">Pending Recon.</th>
+                <th class="tablet-hide px-3 py-2.5 text-center text-xs font-semibold text-slate-500 uppercase tracking-wide" title="Pending Posting: not counted in balances or reports until unticked">Pending Posting</th>
                 <th class="px-3 py-2.5 text-center text-xs font-semibold text-slate-500 uppercase tracking-wide">Manage Transaction</th>
               </tr>
             </thead>
             <tbody>
               ${rows.length
                 ? rowsHtml
-                : '<tr><td colspan="11" class="px-3 py-10 text-center text-sm text-slate-400">No transactions match your filters</td></tr>'}
+                : '<tr><td colspan="12" class="px-3 py-10 text-center text-sm text-slate-400">No transactions match your filters</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -4161,8 +4228,15 @@ function _renderTxPage(container) {
           <div class="col-span-2">
             <label class="flex items-center gap-2 cursor-pointer select-none">
               <input id="txFormPending" type="checkbox" class="w-4 h-4 accent-slate-700">
-              <span class="text-sm text-slate-700">Pending</span>
-              <span class="text-xs text-slate-400">(partially posted &mdash; e.g. restaurant charge before tip)</span>
+              <span class="text-sm text-slate-700">Pending Reconciliation</span>
+              <span class="text-xs text-slate-400">(posted, still to check &mdash; e.g. restaurant charge before tip)</span>
+            </label>
+          </div>
+          <div class="col-span-2" id="txFormPostingWrap">
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input id="txFormPendingPosting" type="checkbox" class="w-4 h-4 accent-orange-600">
+              <span class="text-sm text-slate-700">Pending Posting</span>
+              <span class="text-xs text-slate-400">(not counted in balances or reports until you untick it)</span>
             </label>
           </div>
         </div>
@@ -4292,7 +4366,7 @@ function _txRefreshLinkModal() {
   const src = query(`
     SELECT t.trxDate, t.description, t.amount,
       da.name AS drName, ca.name AS crName
-    FROM "Transaction" t
+    FROM /*ALL_TX*/ "Transaction" t
     LEFT JOIN Account da ON t.drAccountId=da.id
     LEFT JOIN Account ca ON t.crAccountId=ca.id
     WHERE t.id='${txId}'`)[0];
@@ -4323,7 +4397,7 @@ function _txRefreshLinkModal() {
         const ot = query(`
           SELECT t.trxDate, t.description, t.amount,
             da.name AS drName, ca.name AS crName
-          FROM "Transaction" t
+          FROM /*ALL_TX*/ "Transaction" t
           LEFT JOIN Account da ON t.drAccountId=da.id
           LEFT JOIN Account ca ON t.crAccountId=ca.id
           WHERE t.id='${lk.otherId}'`)[0];
@@ -4381,7 +4455,7 @@ function txLinkSearch() {
   const results = query(`
     SELECT t.id, t.trxDate, t.description, t.amount,
       da.name AS drName, ca.name AS crName
-    FROM "Transaction" t
+    FROM /*ALL_TX*/ "Transaction" t
     LEFT JOIN Account da ON t.drAccountId=da.id
     LEFT JOIN Account ca ON t.crAccountId=ca.id
     WHERE t.id NOT IN (${excludeIds})
@@ -4452,13 +4526,14 @@ function txApplyFilters() {
   txF.createdFrom = document.getElementById('fCreatedFrom')?.value || '';
   txF.createdTo   = document.getElementById('fCreatedTo')?.value   || '';
   txF.pending     = document.getElementById('fPending')?.value  || '';
+  txF.posting     = document.getElementById('fPosting')?.value  || '';
   txPage   = 0;
   txEditId = null;
   _renderTxPage();
 }
 
 function txClearFilters() {
-  txF = { dateFrom:'', dateTo:'', drId:'', crId:'', desc:'', source:'', createdFrom:'', createdTo:'', pending:'' };
+  txF = { dateFrom:'', dateTo:'', drId:'', crId:'', desc:'', source:'', createdFrom:'', createdTo:'', pending:'', posting:'' };
   txPage   = 0;
   txEditId = null;
   _renderTxPage();
@@ -4473,6 +4548,27 @@ function txTogglePending(id, checked) {
     db.run('UPDATE "Transaction" SET isPending=?, updatedAt=? WHERE id=?', [checked?1:0, new Date().toISOString(), id]);
     syncAfterWrite();
   } catch(e) { console.error('Pending toggle error:', e.message); }
+}
+
+// Pending Posting: ticking it takes the row out of every balance and report
+// (see _txReadSql); unticking posts it. Re-render so totals, the row marker
+// and the Dashboard tile reflect the change straight away.
+function txTogglePendingPosting(id, checked) {
+  try {
+    db.run('UPDATE "Transaction" SET isPendingPosting=?, updatedAt=? WHERE id=?', [checked?1:0, new Date().toISOString(), id]);
+    syncAfterWrite();
+    if (!checked) showToast('Posted. It now counts in balances and reports.');
+  } catch(e) { console.error('Pending Posting toggle error:', e.message); return; }
+  if (currentPage === 'dashboard') _renderDashboard();
+  else if (document.getElementById('txFormModal')) _renderTxPage();
+}
+
+// Small marker shown next to the description of a transaction that is
+// waiting to be posted. Clicking it posts the transaction.
+function _txNotPostedBadge(id) {
+  return `<button onclick="event.stopPropagation();txTogglePendingPosting('${id}', false)"
+    title="Pending Posting: not counted in balances or reports. Click to post it now."
+    class="flex-shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-orange-100 text-orange-700 hover:bg-orange-200 whitespace-nowrap">Not posted</button>`;
 }
 
 // ── F24 — bulk edit ──────────────────────────────────────────
@@ -4515,7 +4611,7 @@ function txBulkDelete() {
 
 
 function txStartEdit(id) {
-  const tx = query(`SELECT * FROM "Transaction" WHERE id='${id}'`)[0];
+  const tx = query(`${TX_ALL}SELECT * FROM "Transaction" WHERE id='${id}'`)[0];
   if (!tx) return;
   document.getElementById('txFormTitle').textContent = 'Edit Transaction';
   document.getElementById('txFormEditId').value      = id;
@@ -4524,6 +4620,7 @@ function txStartEdit(id) {
   document.getElementById('txFormDesc').value        = tx.description || '';
   document.getElementById('txFormNotes').value       = tx.notes || '';
   { const pc = document.getElementById('txFormPending'); if (pc) pc.checked = !!tx.isPending; }
+  { const pp = document.getElementById('txFormPendingPosting'); if (pp) pp.checked = !!tx.isPendingPosting; }
   acctPickerSetValue('formDrAcct', tx.drAccountId);
   acctPickerRefreshSub('formDrSub', tx.drAccountId);
   if (tx.drSubId) acctPickerSetValue('formDrSub', tx.drSubId);
@@ -4541,7 +4638,7 @@ function _txRefundDeleteWarning(ids) {
   const ph = ids.map(() => '?').join(',');
   let r;
   try {
-    r = query(`SELECT COUNT(*) AS n, COALESCE(SUM(amount),0) AS total FROM "Transaction"
+    r = query(`${TX_ALL}SELECT COUNT(*) AS n, COALESCE(SUM(amount),0) AS total FROM "Transaction"
                WHERE linkedTxId IN (${ph}) AND importSource='Refund' AND id NOT IN (${ph})`, [...ids, ...ids])[0];
   } catch(_) { return ''; }
   if (!r || !r.n) return '';
@@ -4579,7 +4676,7 @@ function _rfRefundedSoFar(originalId) {
 }
 
 function txOpenRefundModal(id) {
-  const tx = query(`SELECT t.*, da.name AS drName, ca.name AS crName
+  const tx = query(`${TX_ALL}SELECT t.*, da.name AS drName, ca.name AS crName
     FROM "Transaction" t
     LEFT JOIN Account da ON t.drAccountId=da.id
     LEFT JOIN Account ca ON t.crAccountId=ca.id
@@ -4636,7 +4733,7 @@ function rfSaveRefund() {
   const showErr = msg => { const e = document.getElementById('rfErr'); if (e) { e.textContent = msg; e.style.display = 'block'; } };
   const originalId = document.getElementById('rfOriginalId')?.value || '';
   if (!originalId) return showErr('Missing original transaction.');
-  const orig = query('SELECT * FROM "Transaction" WHERE id=?', [originalId])[0];
+  const orig = query(TX_ALL + 'SELECT * FROM "Transaction" WHERE id=?', [originalId])[0];
   if (!orig) return showErr('Original transaction no longer exists.');
 
   const date  = document.getElementById('rfDate')?.value;
@@ -4698,6 +4795,7 @@ function txShowNewForm() {
   document.getElementById('txFormDesc').value        = '';
   document.getElementById('txFormNotes').value       = '';
   { const pc = document.getElementById('txFormPending'); if (pc) pc.checked = false; }
+  { const pp = document.getElementById('txFormPendingPosting'); if (pp) pp.checked = false; }
   acctPickerSetValue('formDrAcct', '');
   acctPickerSetValue('formCrAcct', '');
   acctPickerRefreshSub('formDrSub', '');
@@ -4733,6 +4831,7 @@ function txSaveForm() {
   const crSub  = acctPickerGetValue('formCrSub') || null;
   const notes  = document.getElementById('txFormNotes')?.value?.trim() || null;
   const isPend = document.getElementById('txFormPending')?.checked ? 1 : 0;
+  const isPendPost = document.getElementById('txFormPendingPosting')?.checked ? 1 : 0;
 
   const showErr = msg => {
     const e = document.getElementById('txFormErr');
@@ -4759,7 +4858,7 @@ function txSaveForm() {
          WHERE id=?`,
         [trxDate, period, desc, amt, drId, crId, drSub||null, crSub||null, notes||null, now, editId]
       );
-      if (!isFTEdit) db.run('UPDATE "Transaction" SET isPending=? WHERE id=?', [isPend, editId]);
+      if (!isFTEdit) db.run('UPDATE "Transaction" SET isPending=?, isPendingPosting=? WHERE id=?', [isPend, isPendPost, editId]);
     } else {
       // _txSaveToFuture is set by ftShowNewForm() for the Future Transactions page
       const isFuture = (typeof _txSaveToFuture !== 'undefined' && _txSaveToFuture) || date > localYmd();
@@ -4774,9 +4873,9 @@ function txSaveForm() {
       } else {
         db.run(
           `INSERT INTO "Transaction"
-           (id,trxDate,period,description,amount,drAccountId,crAccountId,drSubId,crSubId,notes,isReconciled,importSource,isPending,createdAt,updatedAt)
-           VALUES (?,?,?,?,?,?,?,?,?,?,0,'Manual',?,?,?)`,
-          [id, trxDate, period, desc, amt, drId, crId, drSub||null, crSub||null, notes||null, isPend, now, now]
+           (id,trxDate,period,description,amount,drAccountId,crAccountId,drSubId,crSubId,notes,isReconciled,importSource,isPending,isPendingPosting,createdAt,updatedAt)
+           VALUES (?,?,?,?,?,?,?,?,?,?,0,'Manual',?,?,?,?)`,
+          [id, trxDate, period, desc, amt, drId, crId, drSub||null, crSub||null, notes||null, isPend, isPendPost, now, now]
         );
       }
     }
@@ -7147,10 +7246,10 @@ function aiInjectPanel(accountId) {
           </td>
           <td data-label="Sub-Account" class="px-3 py-1.5 text-xs text-slate-400 whitespace-nowrap">${escHtml(ownSub)}</td>
           <td data-label="Counterpart" class="px-3 py-1.5 text-sm text-slate-500 max-w-[160px] truncate" title="${counterpart}">${counterpart}</td>
-          <td data-label="Pending" class="px-3 py-1.5 text-center">
+          <td data-label="Pending Reconciliation" class="px-3 py-1.5 text-center">
             <input type="checkbox" ${tx.isPending ? 'checked' : ''}
               onchange="txTogglePending('${tx.id}', this.checked)"
-              title="Mark as pending (partially posted)"
+              title="Pending Reconciliation"
               class="w-4 h-4 cursor-pointer accent-amber-600">
           </td>
           <td data-label="Actions" class="px-3 py-1.5 text-right whitespace-nowrap">${_txRowActionsHtml(tx.id)}</td>
@@ -7191,7 +7290,7 @@ function aiInjectPanel(accountId) {
              <th class="px-3 py-2 text-left text-xs font-semibold text-slate-400 uppercase">Side</th>
              <th class="px-3 py-2 text-left text-xs font-semibold text-slate-400 uppercase">Sub-Account</th>
              <th class="px-3 py-2 text-left text-xs font-semibold text-slate-400 uppercase">Counterpart</th>
-             <th class="px-3 py-2 text-center text-xs font-semibold text-slate-400 uppercase">Pending</th>
+             <th class="px-3 py-2 text-center text-xs font-semibold text-slate-400 uppercase" title="Pending Reconciliation">Pending Recon.</th>
              <th class="px-3 py-2 text-right text-xs font-semibold text-slate-400 uppercase">Actions</th>
            </tr>
          </thead>
@@ -7383,7 +7482,7 @@ function _renderSettingsPage(container) {
 
   // ── BACKUP TAB ────────────────────────────────────────────
   function backupTab() {
-    const txCount  = queryVal(`SELECT COUNT(*) FROM "Transaction"`) || 0;
+    const txCount  = queryVal(`${TX_ALL}SELECT COUNT(*) FROM "Transaction"`) || 0;
     const futCount = queryVal(`SELECT COUNT(*) FROM FutureTransaction`) || 0;
     const acctCount= queryVal(`SELECT COUNT(*) FROM Account`) || 0;
     const bgtCount = queryVal(`SELECT COUNT(*) FROM BudgetPlan`) || 0;
@@ -7538,8 +7637,11 @@ function _renderSettingsPage(container) {
     const ALL_TILES = [
       'Net Worth','Total Assets','Total Liabilities','Liquid Cash',
       'Credit Card','Other Debt','Investments','Mortgage',
-      'MTD Income','MTD Expenses','MTD Net','YTD Net','Upcoming'
+      'MTD Income','MTD Expenses','MTD Net','YTD Net','Upcoming',
+      'Pending','Pending Posting'
     ];
+    // Keys are stored in preferences, so 'Pending' keeps its old key.
+    const TILE_LABELS = { 'Pending': 'Pending Reconciliation' };
 
     let order = [];
     try { const u = query('SELECT preferences FROM User LIMIT 1')[0]; if (u && u.preferences) { const p = typeof u.preferences==='string'?JSON.parse(u.preferences):u.preferences; if (Array.isArray(p.dashboardTileOrder)) order = p.dashboardTileOrder; } } catch(e) {}
@@ -7555,7 +7657,7 @@ function _renderSettingsPage(container) {
           <button onclick="dashMoveTile('${key}','up')" ${upDis?'disabled':''} class="px-1 ${upDis?'text-slate-200':'text-slate-500 hover:text-slate-800'}" title="Move up">▲</button>
           <button onclick="dashMoveTile('${key}','down')" ${downDis?'disabled':''} class="px-1 ${downDis?'text-slate-200':'text-slate-500 hover:text-slate-800'}" title="Move down">▼</button>
         </td>
-        <td class="px-3 py-2 text-sm text-slate-700">${key}</td>
+        <td class="px-3 py-2 text-sm text-slate-700">${TILE_LABELS[key] || key}</td>
         <td class="px-3 py-2 text-center">
           <input type="checkbox" ${checked?'checked':''} class="w-4 h-4 accent-slate-700 cursor-pointer"
             onchange="dashToggleTile('${key}',this.checked)">
@@ -7807,7 +7909,7 @@ function _renderSettingsPage(container) {
     const viewDesc = {
       auto:    'Adapts to screen size: cards on phone (<768px), compact on tablet (768–1023px), full table on desktop (≥1024px).',
       phone:   'Cards on every list, regardless of screen size. Best for quick mobile review.',
-      tablet:  'Compact tables with secondary columns (Notes / Source / Pending / Created) hidden. Best for tablet width or when you want a denser desktop view.',
+      tablet:  'Compact tables with secondary columns (Notes / Source / Pending Reconciliation / Pending Posting / Created) hidden. Best for tablet width or when you want a denser desktop view.',
       desktop: 'Always show the full table with every column, regardless of screen size.',
     };
     return `<div class="space-y-6 max-w-md">
@@ -12941,8 +13043,8 @@ function dupRunScan() {
   // at least one matching DR or CR account, not already reviewed
   const candidates = query(`
     SELECT a.id AS aId, b.id AS bId
-    FROM "Transaction" a
-    JOIN "Transaction" b ON b.id > a.id
+    FROM /*ALL_TX*/ "Transaction" a
+    JOIN /*ALL_TX*/ "Transaction" b ON b.id > a.id
     WHERE ABS(CAST(a.amount AS REAL) - CAST(b.amount AS REAL)) <= ${dollar}
       AND ABS(julianday(a.trxDate) - julianday(b.trxDate)) <= ${days}
       AND (
@@ -13626,7 +13728,7 @@ function _accrualInjectPanel(tile, pFrom, pTo, actPList, prevPList) {
           <td class="px-3 py-1.5 text-center">
             <input type="checkbox" ${tx.isPending ? 'checked' : ''}
               onchange="txTogglePending('${tx.id}', this.checked)"
-              title="Mark as pending (partially posted)"
+              title="Pending Reconciliation"
               class="w-4 h-4 cursor-pointer accent-amber-600">
           </td>
           <td class="px-3 py-1.5 text-right whitespace-nowrap">${_txRowActionsHtml(tx.id)}</td>
@@ -13678,7 +13780,7 @@ function _accrualInjectPanel(tile, pFrom, pTo, actPList, prevPList) {
             ${sortTh('amount',      'Effect', 'right')}
             <th class="px-3 py-2 text-left text-xs font-semibold text-slate-400 uppercase">Side</th>
             <th class="px-3 py-2 text-left text-xs font-semibold text-slate-400 uppercase">Counterpart</th>
-            <th class="px-3 py-2 text-center text-xs font-semibold text-slate-400 uppercase">Pending</th>
+            <th class="px-3 py-2 text-center text-xs font-semibold text-slate-400 uppercase" title="Pending Reconciliation">Pending Recon.</th>
             <th class="px-3 py-2 text-right text-xs font-semibold text-slate-400 uppercase">Actions</th>
           </tr>
         </thead>
@@ -16866,7 +16968,7 @@ const RPT_DIMENSIONS = [
   { id: 'description',  label: 'Description',       category: 'What',  sql: "tx.description",                                                kind: 'text' },
   { id: 'source',       label: 'Source',            category: 'What',  sql: "tx.importSource",                                               kind: 'text' },
   { id: 'reconciled',   label: 'Reconciled',        category: 'What',  sql: "CASE tx.isReconciled WHEN 1 THEN 'Yes' ELSE 'No' END",          kind: 'text' },
-  { id: 'pending',      label: 'Pending',           category: 'What',  sql: "CASE COALESCE(tx.isPending,0) WHEN 1 THEN 'Yes' ELSE 'No' END", kind: 'text' },
+  { id: 'pending',      label: 'Pending reconciliation', category: 'What',  sql: "CASE COALESCE(tx.isPending,0) WHEN 1 THEN 'Yes' ELSE 'No' END", kind: 'text' },
   // Filter-only: lets a report say "amount is more than 200".
   { id: 'amount',       label: 'Amount (filter)',   category: 'What',  sql: "tx.amount", kind: 'number', filterOnly: true },
 ];
@@ -19033,12 +19135,12 @@ function rptReset() {
 // data, so "EXPENSE" or an account name doesn't have to be typed exactly.
 function _rptDistinctValues(dim) {
   try {
-    const res = db.exec(`SELECT DISTINCT ${dim.sql} AS v
+    const res = db.exec(_txReadSql(`SELECT DISTINCT ${dim.sql} AS v
 FROM "Transaction" tx
 LEFT JOIN Account dra ON dra.id = tx.drAccountId
 LEFT JOIN Account cra ON cra.id = tx.crAccountId
 WHERE ${dim.sql} IS NOT NULL AND ${dim.sql} <> ''
-ORDER BY 1 LIMIT 400`);
+ORDER BY 1 LIMIT 400`));
     return res && res[0] ? res[0].values.map(r => String(r[0])) : [];
   } catch (_) { return []; }
 }
@@ -19195,7 +19297,7 @@ function _rptRunReport() {
   try { sql = _rptBuildQuery(_rptConfig); }
   catch (e) { _rptResult = { error: e.message }; _rptRenderResult(); return; }
   try {
-    const res  = db.exec(sql);
+    const res  = db.exec(_txReadSql(sql));
     const cols = res && res[0] ? res[0].columns : [];
     const flat = res && res[0] ? res[0].values.map(r => Object.fromEntries(cols.map((c, i) => [c, r[i]]))) : [];
     _rptResult = _rptPivot(flat, _rptConfig);
@@ -19218,7 +19320,7 @@ function _rptCompute(cfg) {
     let sql;
     try { sql = _rptBuildQuery(cfg); } catch (e) { return { error: e.message }; }
     try {
-      const res  = db.exec(sql);
+      const res  = db.exec(_txReadSql(sql));
       const cols = res && res[0] ? res[0].columns : [];
       const flat = res && res[0] ? res[0].values.map(r => Object.fromEntries(cols.map((c, i) => [c, r[i]]))) : [];
       const out = _rptPivot(flat, cfg); out.sql = sql; return out;
@@ -19637,7 +19739,7 @@ LEFT JOIN Account cra ON cra.id = tx.crAccountId
 ${where}
 ORDER BY tx.trxDate DESC LIMIT 500`;
   try {
-    const res  = db.exec(sql);
+    const res  = db.exec(_txReadSql(sql));
     const cols = res && res[0] ? res[0].columns : [];
     const rows = res && res[0] ? res[0].values.map(r => Object.fromEntries(cols.map((c, i) => [c, r[i]]))) : [];
     _rptShowDrillModal(rows, rowKey, colKey);
@@ -19962,7 +20064,7 @@ function drillOpenTx(id, kind) {
     return;
   }
   // Filter Transactions list to this specific row (description+amount+date is a unique-enough key for the user)
-  const row = query(`SELECT description, amount, substr(trxDate,1,10) AS d FROM "Transaction" WHERE id='${id.replace(/'/g,"''")}'`)[0];
+  const row = query(`${TX_ALL}SELECT description, amount, substr(trxDate,1,10) AS d FROM "Transaction" WHERE id='${id.replace(/'/g,"''")}'`)[0];
   if (!row) { navigate('transactions'); return; }
   txOpenFiltered({ desc: row.description || '', dateFrom: row.d, dateTo: row.d }, 'tx ' + (row.description || ''));
 }
@@ -19970,7 +20072,7 @@ function drillOpenTx(id, kind) {
 // Apply partial filter overrides to the Transactions filter state,
 // then navigate. Filter inputs are re-rendered from txF so they reflect.
 function txOpenFiltered(partial, label) {
-  txF = Object.assign({ dateFrom:'', dateTo:'', drId:'', crId:'', desc:'', source:'', createdFrom:'', createdTo:'' }, txF, partial || {});
+  txF = Object.assign({ dateFrom:'', dateTo:'', drId:'', crId:'', desc:'', source:'', createdFrom:'', createdTo:'', pending:'', posting:'' }, txF, partial || {});
   txFiltersOpen = true;
   txPage = 0;
   _txComboTab = 'transactions';
