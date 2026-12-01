@@ -11,7 +11,7 @@ Read at the start of every session. Append, don't rewrite. Each entry: what / wh
 - **Why:** Dhruv asked for gains and losses to be accounted for. Before, the full proceeds were credited to the investment account, so its balance drifted from cost and the P&L never showed realized gains.
 - **Cost basis:** unchanged, specific lot (user picks the lot). A FIFO helper (`eqCalcFIFO`) exists but is unused; not wired in.
 - **Rejected:** a separate expense account for losses (one income account nets gains and losses, simpler P&L line); marking the investment account to market (the app has no price history; unrealized gain stays on the Equity page only).
-- **Fees (Dhruv asked, same day):** buy fees go into cost basis (lot price stored fee-inclusive), sale fees reduce proceeds. Rejected: a separate fee expense account (would double-count against the gain and split the true return).
+- **Fees (Dhruv, same day):** sale fee = expense to an account picked on the form (default in Settings), posted DR fee expense / CR cash; gain stays gross. Dhruv asked for this after a first version netted the fee off the proceeds. Buy fee goes into cost basis (lot price stored fee-inclusive); Dhruv only asked about sale fees.
 - **Past sales:** left as they are (Dhruv chose "new sales only"). Rejected: a Review-and-fix button, and an automatic fix on load.
 
 ---

@@ -2238,10 +2238,11 @@ function startApp() {
   // proceeds against the investment account in one entry.
   try { db.run('ALTER TABLE EquityLotSale ADD COLUMN gainTxId TEXT'); } catch(e) {}
   // fees: brokerage fee / commission. On a buy it is part of the cost basis
-  // (EquityLot.price is stored as total cost / qty); on a sale it reduces the
-  // proceeds (EquityLotSale.proceeds is net of it).
+  // (EquityLot.price is stored as total cost / qty). On a sale it posts as an
+  // expense (feeTxId: DR fee expense / CR cash); proceeds and gain are gross.
   try { db.run('ALTER TABLE EquityLot ADD COLUMN fees REAL'); } catch(e) {}
   try { db.run('ALTER TABLE EquityLotSale ADD COLUMN fees REAL'); } catch(e) {}
+  try { db.run('ALTER TABLE EquityLotSale ADD COLUMN feeTxId TEXT'); } catch(e) {}
 
   // Ensure NotificationConfig table exists
   try {
@@ -8718,6 +8719,7 @@ const _DEF_ACCT_FIELDS = [
   { key:'sellDr', form:'Record Sale',     label:'DR account (cash received)' },
   { key:'sellCr', form:'Record Sale',     label:'CR account (investment)' },
   { key:'sellGl', form:'Record Sale',     label:'Realized gain/loss account (income)' },
+  { key:'sellFee', form:'Record Sale',    label:'Sale fees account (expense)' },
   { key:'divDr',  form:'Record Dividend', label:'DR account (cash received)' },
   { key:'divCr',  form:'Record Dividend', label:'CR account (income)' },
 ];
@@ -14873,6 +14875,11 @@ query(`SELECT ticker FROM MarketPrice WHERE isManual=1`)
             <div id="eqSellGlWrap"></div>
             <p class="text-xs text-slate-400 mt-1">The investment account is credited the cost basis. The difference from the proceeds posts here.</p>
           </div>
+          <div class="col-span-2">
+            <label class="block text-xs text-slate-500 mb-1">Fees Account <span class="text-slate-400">(expense)</span></label>
+            <div id="eqSellFeeWrap"></div>
+            <p class="text-xs text-slate-400 mt-1">Any fee is recorded as an expense here and comes out of the cash received.</p>
+          </div>
         </div>
         <div id="eqSellPreview"></div>
         <p id="eqSellErr" style="display:none" class="text-xs text-red-500"></p>
@@ -15131,15 +15138,16 @@ function eqReverseBuy(lotId) {
 }
 
 function eqReverseSale(saleId) {
-  const sale = query(`SELECT s.id, s.trxDate, s.period, CAST(s.qty AS REAL) AS qty, CAST(s.proceeds AS REAL) AS proceeds, s.linkedTxId, s.gainTxId, el.ticker
+  const sale = query(`SELECT s.id, s.trxDate, s.period, CAST(s.qty AS REAL) AS qty, CAST(s.proceeds AS REAL) AS proceeds, s.linkedTxId, s.gainTxId, s.feeTxId, el.ticker
     FROM EquityLotSale s LEFT JOIN EquityLot el ON el.id=s.lotId WHERE s.id=?`, [saleId])[0];
   if (!sale) return alert('Sale not found.');
   if (_eqPeriodLocked(sale.period)) return alert(_eqLockedMsg(sale.period));
-  if (!confirm(`Reverse this sale?\n\n${sale.ticker||''}: ${(+sale.qty).toFixed(4)} shares sold ${fmtDate(sale.trxDate)} for ${fmtCurrency(sale.proceeds||0,2)}.\n\nThe shares go back to the lot, and its "Sell ${sale.ticker||''}" entry${sale.gainTxId ? ' and its realized gain/loss entry' : ''} in Transactions ${sale.gainTxId ? 'are' : 'is'} deleted. It can't be undone.`)) return;
+  if (!confirm(`Reverse this sale?\n\n${sale.ticker||''}: ${(+sale.qty).toFixed(4)} shares sold ${fmtDate(sale.trxDate)} for ${fmtCurrency(sale.proceeds||0,2)}.\n\nThe shares go back to the lot, and its "Sell ${sale.ticker||''}" entry${sale.gainTxId || sale.feeTxId ? ' and its gain/loss and fee entries' : ''} in Transactions ${sale.gainTxId || sale.feeTxId ? 'are' : 'is'} deleted. It can't be undone.`)) return;
   try {
     db.run('BEGIN');
     db.run('DELETE FROM EquityLotSale WHERE id=?', [saleId]);
     if (sale.gainTxId) _eqDeleteTx(sale.gainTxId);
+    if (sale.feeTxId)  _eqDeleteTx(sale.feeTxId);
     // A multi-lot sale can share one register entry; delete it only when nothing else references it
     if (sale.linkedTxId && !(queryVal('SELECT COUNT(*) FROM EquityLotSale WHERE linkedTxId=?', [sale.linkedTxId]) || 0)) _eqDeleteTx(sale.linkedTxId);
     db.run('COMMIT');
@@ -15210,9 +15218,10 @@ function divReverse(id, kind) {
 function eqUnwindSale(saleId, ticker) {
   if (!confirm(`Unwind this sale of ${ticker}? The lot will return to "Lots with On Hand".`)) return;
   try {
-    const sale = query(`SELECT linkedTxId, gainTxId FROM EquityLotSale WHERE id=?`, [saleId])[0];
+    const sale = query(`SELECT linkedTxId, gainTxId, feeTxId FROM EquityLotSale WHERE id=?`, [saleId])[0];
     db.run('DELETE FROM EquityLotSale WHERE id=?', [saleId]);
     if (sale && sale.gainTxId) _eqDeleteTx(sale.gainTxId);
+    if (sale && sale.feeTxId)  _eqDeleteTx(sale.feeTxId);
     if (sale && sale.linkedTxId) {
       // Only delete the transaction if no other lot sales still reference it.
       // A multi-lot FIFO sale shares one linkedTxId across several EquityLotSale rows.
@@ -15866,6 +15875,7 @@ function eqOpenSellModal(lotId) {
 
   document.getElementById('eqSellDrWrap').innerHTML = acctPickerHtml('eqSellDr',_defAcct('sellDr'),'DR account (cash received)\u2026',{isFilter:true});
   document.getElementById('eqSellCrWrap').innerHTML = acctPickerHtml('eqSellCr',_defAcct('sellCr'),'CR account (investment)\u2026',{isFilter:true});
+  document.getElementById('eqSellFeeWrap').innerHTML = acctPickerHtml('eqSellFee',_defAcct('sellFee'),'Fees expense account\u2026',{isFilter:true});
   document.getElementById('eqSellGlWrap').innerHTML = acctPickerHtml('eqSellGl',_eqDefaultGainLossAcct(),'Realized Gain/Loss (created if blank)\u2026',{isFilter:true});
 
   modalDiv.style.display = 'flex';
@@ -16019,13 +16029,13 @@ function eqSellUpdatePreview() {
   }
 
   const costBasis = qty * lot.price;
-  const proceeds  = qty * price - fees;
+  const proceeds  = qty * price;
   const gl        = proceeds - costBasis;
 
   prev.innerHTML = `
     <div class="grid grid-cols-3 gap-0 border border-slate-200 rounded-lg overflow-hidden mt-2">
       <div class="px-3 py-2 text-center border-r border-slate-200">
-        <div class="text-xs text-slate-500">${fees > 0 ? 'Proceeds after fees' : 'Proceeds'}</div>
+        <div class="text-xs text-slate-500">Proceeds</div>
         <div class="text-sm font-bold text-slate-800">${fmtCurrency(proceeds, 2)}</div>
       </div>
       <div class="px-3 py-2 text-center border-r border-slate-200">
@@ -16036,7 +16046,8 @@ function eqSellUpdatePreview() {
         <div class="text-xs text-slate-500">Realized G/L</div>
         <div class="text-sm font-bold ${gl >= 0 ? 'text-green-700' : 'text-red-600'}">${gl >= 0 ? '+' : ''}${fmtCurrency(gl, 2)}</div>
       </div>
-    </div>`;
+    </div>
+    ${fees > 0 ? `<p class="text-xs text-slate-500 mt-1.5">Fee ${fmtCurrency(fees, 2)} posts as an expense. Cash received: <strong>${fmtCurrency(proceeds - fees, 2)}</strong></p>` : ''}`;
 }
   // ── Save handlers ──────────────────────────────────────────
 function eqSaveBuy() {
@@ -16140,6 +16151,7 @@ function eqSaveSell() {
   const drId   = acctPickerGetValue('eqSellDr');
   const crId   = acctPickerGetValue('eqSellCr');
   let   glId   = acctPickerGetValue('eqSellGl');
+  const feeAcctId = acctPickerGetValue('eqSellFee');
 
   const errEl   = modal.querySelector('#eqSellErr');
   const showErr = msg => { if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; } };
@@ -16149,6 +16161,8 @@ function eqSaveSell() {
   if (isNaN(qty)||qty<=0) return showErr('Quantity must be positive.');
   if (isNaN(price)||price<=0) return showErr('Sale price must be positive.');
   if (fees < 0)           return showErr('Fees can\'t be negative.');
+  if (fees > 0 && !feeAcctId) return showErr('Pick the expense account for the fee.');
+  if (fees > 0 && (feeAcctId === drId || feeAcctId === crId)) return showErr('The fees account must be different from the cash and investment accounts.');
   if (!drId)              return showErr('DR account is required.');
   if (!crId)              return showErr('CR account is required.');
   if (glId && (glId === drId || glId === crId)) return showErr('The gain/loss account must be different from the cash and investment accounts.');
@@ -16163,9 +16177,9 @@ function eqSaveSell() {
   if (qty > remaining + 0.000001) return showErr(`Only ${remaining.toFixed(4)} shares available in this lot.`);
 
   const costBasis = _eqCents(qty * lot.costPerShare);
-  // Proceeds are net of fees: cash actually received.
-  const proceeds  = _eqCents(qty * price - fees);
-  if (proceeds < 0) return showErr('Fees are more than the sale amount.');
+  // Proceeds and gain are gross; the fee posts separately as an expense.
+  const proceeds  = _eqCents(qty * price);
+  const feeAmt    = _eqCents(fees);
   const gainLoss  = _eqCents(proceeds - costBasis);
   const now       = new Date().toISOString();
   const period    = date.slice(0,4) + date.slice(5,7);
@@ -16180,10 +16194,19 @@ function eqSaveSell() {
       [txId, trxDate, period, 'Sell '+lot.ticker, Math.min(proceeds, costBasis), drId, crId, notes||null, now, now]
     );
     const gainTxId = _eqPostGainLossTx({ ticker: lot.ticker, trxDate, period, gainLoss, cashId: drId, invId: crId, glId, notes, now }) || null;
+    let feeTxId = null;
+    if (feeAmt >= 0.005) {
+      feeTxId = genId();
+      db.run(
+        `INSERT INTO "Transaction" (id,trxDate,period,description,amount,drAccountId,crAccountId,notes,isReconciled,importSource,createdAt,updatedAt)
+         VALUES (?,?,?,?,?,?,?,?,0,'Equity',?,?)`,
+        [feeTxId, trxDate, period, 'Sale fee - ' + lot.ticker, feeAmt, feeAcctId, drId, notes||null, now, now]
+      );
+    }
     db.run(
-      `INSERT INTO EquityLotSale (id,lotId,trxDate,period,qty,price,proceeds,costBasis,gainLoss,drAccountId,crAccountId,notes,linkedTxId,gainTxId,fees,createdAt)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [genId(), lotId, trxDate, period, qty, price, proceeds, costBasis, gainLoss, drId, crId, notes||null, txId, gainTxId, fees||null, now]
+      `INSERT INTO EquityLotSale (id,lotId,trxDate,period,qty,price,proceeds,costBasis,gainLoss,drAccountId,crAccountId,notes,linkedTxId,gainTxId,fees,feeTxId,createdAt)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [genId(), lotId, trxDate, period, qty, price, proceeds, costBasis, gainLoss, drId, crId, notes||null, txId, gainTxId, feeAmt||null, feeTxId, now]
     );
     db.run('COMMIT');
     syncAfterWrite();
