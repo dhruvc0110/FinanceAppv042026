@@ -20,6 +20,7 @@ so you don't have to hunt through the history to find them.
 | `snapshot/2026-11-30` | Live version from 30 Nov 2026 (Pending to Close revert, Projected to Close). Last version before Pending was renamed Pending Reconciliation and Pending Posting was added. |
 | `snapshot/2026-11-30b` | Live version from 30 Nov 2026 evening (Pending Reconciliation, Pending Posting, Dashboard tiles). Last version before the pending boxes were added to Repeatable templates and Future Transactions. |
 | `snapshot/2026-11-30c` | Live version from 30 Nov 2026 evening (pending boxes on Repeatable templates and Future Transactions). Last version before the pill's New transaction opened over every page, amount formulas and live DR/CR balances. |
+| `snapshot/2026-11-30d` | Live version from 30 Nov 2026 evening (New transaction over any page, amount formulas, live DR/CR balances). Last version before formulas worked on phones, negative amounts and the shorter Estimated PTD/ITD line. |
 
 Before each new change goes live, a new snapshot of the current live version
 is made first and added to this table.

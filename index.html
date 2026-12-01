@@ -2583,7 +2583,7 @@ function _txFormModalHtml(ic) {
           </div>
           <div>
             <label class="block text-xs text-slate-500 mb-1">Amount</label>
-            <input id="txFormAmt" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00 or 10*5+4*15" oninput="_txFormPreviewUpdate()" class="${ic}">
+            <input id="txFormAmt" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="0.00, -25 or 10*5+4*15" oninput="_txFormPreviewUpdate()" class="${ic}">
             <div id="txFormAmtCalc" class="text-xs text-slate-500 mt-1" style="display:none"></div>
           </div>
           <div class="col-span-2">
@@ -4360,7 +4360,7 @@ function _renderTxPage(container) {
           </div>
           <div>
             <label class="block text-xs text-slate-500 mb-1">Return amount</label>
-            <input id="rfAmt" type="number" step="0.01" placeholder="0.00" class="${ic}">
+            <input id="rfAmt" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="0.00 or 10*5+4*15" class="${ic}">
           </div>
           <div class="col-span-2">
             <label class="block text-xs text-slate-500 mb-1">Description</label>
@@ -4826,7 +4826,7 @@ function rfSaveRefund() {
 
   const date  = document.getElementById('rfDate')?.value;
   const desc  = document.getElementById('rfDesc')?.value?.trim();
-  const amt   = parseFloat(document.getElementById('rfAmt')?.value);
+  const amt   = evalAmountFormula(document.getElementById('rfAmt')?.value);
   const drId  = acctPickerGetValue('rfDrAcct');
   const crId  = acctPickerGetValue('rfCrAcct');
   const drSub = acctPickerGetValue('rfDrSub') || null;
@@ -4963,11 +4963,11 @@ function _txFormPreviewUpdate() {
     const a = isNaN(amt) ? 0 : amt;
     const up = (side === 'dr') === b.drNatural;           // DR raises a debit-natural account
     const after = notCounted ? b.bal : b.bal + (up ? a : -a);
-    const scope = b.isPL ? periodLabel(period) + ' PTD' : 'Balance';
+    const scope = b.isPL ? 'PTD' : 'ITD';
     const colour = after < 0 ? 'text-red-600' : 'text-slate-700';
     el.style.display = '';
-    el.innerHTML = `<span class="text-slate-400">${scope} after save:</span> <strong class="${colour}">${fmtCurrency(after, 2)}</strong>`
-      + ` <span class="text-slate-400">(now ${fmtCurrency(b.bal, 2)}${notCounted ? ', not counted while Pending Posting' : ''})</span>`;
+    el.title = (b.isPL ? periodLabel(period) + ' period to date' : 'Inception to date') + ' after save. Now ' + fmtCurrency(b.bal, 2) + (notCounted ? '. Not counted while Pending Posting.' : '.');
+    el.innerHTML = `<span class="text-slate-400">Estimated</span> <strong class="${colour}">${fmtCurrency(after, 2)}</strong> <span class="text-slate-400">${scope}</span>`;
   });
 }
 
@@ -5027,7 +5027,7 @@ function txSaveForm() {
 
   if (!date)                    return showErr('Date is required.');
   if (!desc)                    return showErr('Description is required.');
-  if (isNaN(amt) || amt < 0)   return showErr('Amount must be a positive number or a formula like 10*5+4*15.');
+  if (isNaN(amt))              return showErr('Amount must be a number or a formula like 10*5+4*15.');
   if (!drId)                    return showErr('DR Account is required — search and select from the list.');
   if (!crId)                    return showErr('CR Account is required — search and select from the list.');
   if (drId === crId && drSub === crSub) return showErr('DR and CR cannot be the same account and sub-account.');
@@ -8563,7 +8563,7 @@ function _renderSettingsPage(container) {
           </div>
           <div>
             <label class="block text-xs text-slate-500 mb-1">Amount</label>
-            <input id="repAmt" type="number" step="0.01" min="0" class="w-full border border-slate-300 rounded px-2 py-1.5 text-sm text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400" placeholder="0.00">
+            <input id="repAmt" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" class="w-full border border-slate-300 rounded px-2 py-1.5 text-sm text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400" placeholder="0.00">
           </div>
           <div class="col-span-2">
             <label class="block text-xs text-slate-500 mb-1">Transaction Description</label>
@@ -12963,7 +12963,7 @@ function renderRepeatableInner(container) {
           </div>
           <div>
             <label class="block text-xs text-slate-500 mb-1">Amount <span class="text-slate-400">($0 is allowed)</span></label>
-            <input id="repAmt" type="number" step="0.01" min="0" class="${IC}" placeholder="0.00">
+            <input id="repAmt" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" class="${IC}" placeholder="0.00">
           </div>
           <div>
             <label class="block text-xs text-slate-500 mb-1">Day of Month <span class="text-slate-400">(1–31 or Last day, optional)</span></label>
@@ -13385,7 +13385,7 @@ function repSave() {
   const id       = document.getElementById('repModalId').value;
   const name     = document.getElementById('repName').value.trim();
   const desc     = document.getElementById('repDesc').value.trim();
-  const amt      = parseFloat(document.getElementById('repAmt').value);
+  const amt      = evalAmountFormula(document.getElementById('repAmt').value);
   const dom      = document.getElementById('repDay').value.trim();
   const notes    = document.getElementById('repNotes').value.trim() || null;
   const active   = document.getElementById('repActive').checked ? 'ACTIVE' : 'DISABLED';
@@ -13402,7 +13402,7 @@ function repSave() {
 
   if (!name)            return showErr('Template name is required.');
   if (!desc)            return showErr('Transaction description is required.');
-  if (isNaN(amt)||amt<0) return showErr('Amount must be zero or a positive number.');
+  if (isNaN(amt)) return showErr('Amount must be a number or a formula like 10*5+4*15.');
   if (!drId)            return showErr('DR Account is required.');
   if (!crId)            return showErr('CR Account is required.');
 
@@ -13495,7 +13495,7 @@ function repPlay(id) {
         </div>
         <div>
           <label style="display:block;font-size:0.75rem;color:#64748b;margin-bottom:0.25rem">Amount</label>
-          <input id="rpAmt" type="number" step="0.01" min="0" value="${r.amount}" placeholder="0.00" style="${IC}">
+          <input id="rpAmt" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" value="${r.amount}" placeholder="0.00" style="${IC}">
         </div>
         <div style="grid-column:1/-1">
           <label style="display:block;font-size:0.75rem;color:#64748b;margin-bottom:0.25rem">Description</label>
@@ -13543,7 +13543,7 @@ function repPlay(id) {
 
 function repPlaySave() {
   const date  = document.getElementById('rpDate')?.value;
-  const amt   = parseFloat(document.getElementById('rpAmt')?.value);
+  const amt   = evalAmountFormula(document.getElementById('rpAmt')?.value);
   const desc  = document.getElementById('rpDesc')?.value?.trim();
   const drId  = acctPickerGetValue('rpDr');
   const crId  = acctPickerGetValue('rpCr');
@@ -13558,7 +13558,7 @@ function repPlaySave() {
 
   if (!date)              return showErr('Date is required.');
   if (!desc)              return showErr('Description is required.');
-  if (isNaN(amt) || amt < 0) return showErr('Amount must be zero or a positive number.');
+  if (isNaN(amt)) return showErr('Amount must be a number or a formula like 10*5+4*15.');
   if (!drId)              return showErr('DR Account is required.');
   if (!crId)              return showErr('CR Account is required.');
 
