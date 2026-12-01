@@ -2626,17 +2626,21 @@ function _txFormModalHtml(ic) {
     </div>`;
 }
 
-// Pill middle button: jump to the Transactions sub-tab (where the New
-// Transaction modal lives) from any page, then open the form.
+// Pill "New transaction" button: open the transaction form on top of
+// whatever page is showing, without moving it. If the page already has the
+// form (Transactions / Future Transactions) that copy is reused; otherwise
+// the form is mounted on its own (#txFormOverlayHost). After Save the page
+// behind is refreshed in place (_txRefreshBehind) so the new transaction
+// shows straight away.
+let _txFormFromPill = false;
 function txOpenNewFromPill() {
-  // On Account Inquiry, keep the inquiry on screen: open the form over it,
-  // and refresh the inquiry after Save so the new transaction shows straight away.
-  if (_onAccountInquiry()) { _txOpenFormOverlay(); return; }
-  navigate('transactions');
-  if (typeof _txComboTab !== 'undefined' && _txComboTab !== 'transactions') {
-    txComboSetTab('transactions');
+  _txSaveToFuture = false;           // always a normal transaction (future dates still go to Future)
+  if (document.getElementById('txFormModal')) {
+    _txFormFromPill = true;
+    txShowNewForm();
+    return;
   }
-  txShowNewForm();
+  _txOpenFormOverlay();
 }
 
 function _onAccountInquiry() {
@@ -2656,11 +2660,36 @@ function _txOpenFormOverlay() {
   host.id = 'txFormOverlayHost';
   host.innerHTML = _txFormModalHtml(ic);
   document.body.appendChild(host);
-  _txSaveToFuture = false;
+  _txFormFromPill = true;
   txShowNewForm();
 }
 function _txRemoveFormOverlay() {
   document.getElementById('txFormOverlayHost')?.remove();
+}
+
+// Redraw the page behind the form after a pill save, keeping its state
+// (open panels, filters, scroll) where the page supports it. Pages that show
+// no transaction figures, or hold unsaved input (Ask chat, Settings,
+// Documents...), are left untouched.
+const _TX_NO_REFRESH_PAGES = ['ask', 'settings', 'roadmap', 'documents', 'shock-test', 'import-transactions'];
+function _txRefreshBehind() {
+  if (_onAccountInquiry()) { _renderAIPage(); return; }
+  if (currentPage === 'dashboard') { _renderDashboard(); return; }
+  if (currentPage === 'future-transactions') { _renderFTPage(); return; }
+  if (currentPage === 'transactions') {
+    if (_txComboTab === 'transactions') _renderTxPage();
+    else if (_txComboTab === 'future-transactions') _renderFTPage();
+    return;
+  }
+  if (_TX_NO_REFRESH_PAGES.includes(currentPage)) return;
+  // Everything else: re-render the same page and put the scroll back.
+  const scrollers = ['pageContent', 'atContent', 'fsContent', 'teContent', 'asContent', 'txComboContent']
+    .map(id => document.getElementById(id)).filter(Boolean)
+    .map(el => [el.id, el.scrollTop]);
+  const winY = window.scrollY;
+  navigate(currentPage);
+  scrollers.forEach(([id, top]) => { const el = document.getElementById(id); if (el) el.scrollTop = top; });
+  window.scrollTo(0, winY);
 }
 
 // ════════════════════════════════════════════════════════════
@@ -4858,6 +4887,7 @@ function txHideForm() {
   if (m) m.style.display = 'none';
   _txClearFormErr();
   _txRemoveFormOverlay();
+  _txFormFromPill = false;
 }
 
 function _txClearFormErr() {
@@ -4928,12 +4958,12 @@ function txSaveForm() {
         );
       }
     }
-    const fromOverlay = !!document.getElementById('txFormOverlayHost');
+    const fromPill = _txFormFromPill;
     txHideForm();
     syncAfterWrite();
     // Re-render the correct page
-    if (fromOverlay) {
-      if (_onAccountInquiry()) _renderAIPage();
+    if (fromPill) {
+      _txRefreshBehind();
       showToast(date > localYmd() ? 'Saved to Future Transactions' : 'Transaction added');
     }
     else if (currentPage === 'future-transactions') { ftPage = 0; _renderFTPage(); }
