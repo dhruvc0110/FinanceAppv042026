@@ -4,6 +4,17 @@ Read at the start of every session. Append, don't rewrite. Each entry: what / wh
 
 ---
 
+## 2026-12-01 — Realized gains and losses on equity sales (Claude project thread)
+
+### Decided: A sale credits the investment account at cost basis and posts the gain or loss to an income account.
+- **What:** two register entries per sale ("Sell T" for min(proceeds, basis), plus "Realized gain/loss - T"). Gain-loss account = INCOME, default code `RGL`, chosen on the Record Sale form / Settings default `sellGl`. Loss = negative income on the P&L. See HANDOFF.md 2026-12-01.
+- **Why:** Dhruv asked for gains and losses to be accounted for. Before, the full proceeds were credited to the investment account, so its balance drifted from cost and the P&L never showed realized gains.
+- **Cost basis:** unchanged, specific lot (user picks the lot). A FIFO helper (`eqCalcFIFO`) exists but is unused; not wired in.
+- **Rejected:** a separate expense account for losses (one income account nets gains and losses, simpler P&L line); marking the investment account to market (the app has no price history; unrealized gain stays on the Equity page only).
+- **Past sales:** a Review and fix button on the Equity page, applied only when Dhruv clicks; locked months skipped.
+
+---
+
 ## 2026-11-22 — Scheduled posting time + device local time (Claude project thread)
 
 ### Decided: Scheduled (future) transactions post at a set time on their date — End (11:59 PM, default) or Start (12:01 AM).
