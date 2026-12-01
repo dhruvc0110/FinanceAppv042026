@@ -1729,6 +1729,7 @@ function _apRenderDrop(input) {
 function acctPickerOnInput(input) {
   input.dataset.selectedId = '';
   _apRenderDrop(input);
+  _apChanged(input.closest('.acct-picker-wrap')?.dataset.wrapperId);
 }
 function acctPickerOnFocus(input) { _apRenderDrop(input); }
 
@@ -1795,6 +1796,11 @@ function acctPickerSelect(optEl) {
   drop.classList.add('hidden');
   const subId = wrap.dataset.subPicker;
   if (subId) acctPickerRefreshSub(subId, optEl.dataset.id);
+  _apChanged(wrap.dataset.wrapperId);
+}
+// Lets a form react when one of its account pickers changes.
+function _apChanged(wrapperId) {
+  if ((wrapperId === 'formDrAcct' || wrapperId === 'formCrAcct') && typeof _txFormPreviewUpdate === 'function') _txFormPreviewUpdate();
 }
 
 function acctPickerGetValue(wrapperId) {
@@ -1816,6 +1822,7 @@ function acctPickerSetValue(wrapperId, accountId) {
     input.value = acct ? acct.code + ' \u2014 ' + acct.name : '';
   }
   input.dataset.selectedId = accountId || '';
+  _apChanged(wrapperId);
 }
 
 function acctPickerRefreshSub(subPickerId, parentAcctId) {
@@ -2553,14 +2560,146 @@ function _pillInitDrag() {
   handle.addEventListener('pointercancel', end);
 }
 
-// Pill middle button: jump to the Transactions sub-tab (where the New
-// Transaction modal lives) from any page, then open the form.
+// The New / Edit Transaction modal. Rendered inside the Transactions page,
+// and also mounted on its own over Account Inquiry by the pill's
+// "New transaction" button (see txOpenNewFromPill), so the inquiry stays
+// in the background and refreshes after Save.
+function _txFormModalHtml(ic) {
+  return `
+    <!-- Transaction Form Modal (shared by New and Edit) -->
+    <div id="txFormModal" style="display:none"
+      onclick="if(event.target===this)txHideForm()"
+      class="fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-50 p-4">
+      <div class="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 id="txFormTitle" class="text-base font-semibold text-slate-900">New Transaction</h2>
+          <button onclick="txHideForm()" class="text-slate-400 hover:text-slate-700 text-xl leading-none">&times;</button>
+        </div>
+        <input type="hidden" id="txFormEditId" value="">
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">Date</label>
+            <input id="txFormDate" type="date" onchange="_txFormPreviewUpdate()" class="${ic}">
+          </div>
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">Amount</label>
+            <input id="txFormAmt" type="text" inputmode="decimal" autocomplete="off" placeholder="0.00 or 10*5+4*15" oninput="_txFormPreviewUpdate()" class="${ic}">
+            <div id="txFormAmtCalc" class="text-xs text-slate-500 mt-1" style="display:none"></div>
+          </div>
+          <div class="col-span-2">
+            <label class="block text-xs text-slate-500 mb-1">Description</label>
+            <input id="txFormDesc" type="text" placeholder="Description" class="${ic}">
+          </div>
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">DR Account</label>
+            ${acctPickerHtml('formDrAcct', '', 'Search DR account\u2026', { subPickerId: 'formDrSub' })}
+            ${subPickerHtml('formDrSub', '', 'formDrAcct', '')}
+            <div id="txFormDrPreview" class="text-xs mt-1" style="display:none"></div>
+          </div>
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">CR Account</label>
+            ${acctPickerHtml('formCrAcct', '', 'Search CR account\u2026', { subPickerId: 'formCrSub' })}
+            ${subPickerHtml('formCrSub', '', 'formCrAcct', '')}
+            <div id="txFormCrPreview" class="text-xs mt-1" style="display:none"></div>
+          </div>
+          <div class="col-span-2">
+            <label class="block text-xs text-slate-500 mb-1">Notes <span class="text-slate-400">(optional)</span></label>
+            <input id="txFormNotes" type="text" placeholder="Optional" class="${ic}">
+          </div>
+          <div class="col-span-2">
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input id="txFormPending" type="checkbox" class="w-4 h-4 accent-slate-700">
+              <span class="text-sm text-slate-700">Pending Reconciliation</span>
+              <span class="text-xs text-slate-400">(posted, still to check &mdash; e.g. restaurant charge before tip)</span>
+            </label>
+          </div>
+          <div class="col-span-2" id="txFormPostingWrap">
+            <label class="flex items-center gap-2 cursor-pointer select-none">
+              <input id="txFormPendingPosting" type="checkbox" onchange="_txFormPreviewUpdate()" class="w-4 h-4 accent-orange-600">
+              <span class="text-sm text-slate-700">Pending Posting</span>
+              <span class="text-xs text-slate-400">(not counted in balances or reports until you untick it)</span>
+            </label>
+          </div>
+        </div>
+        <p id="txFormErr" style="display:none" class="text-xs text-red-500"></p>
+        <div class="flex gap-3 pt-1">
+          <button onclick="txSaveForm()"
+            class="flex-1 bg-slate-900 text-white py-2 rounded-lg text-sm font-medium hover:bg-slate-700 transition">
+            Save Transaction
+          </button>
+          <button onclick="txHideForm()"
+            class="px-4 border border-slate-300 rounded-lg text-sm text-slate-600 hover:bg-slate-50 transition">
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>`;
+}
+
+// Pill "New transaction" button: open the transaction form on top of
+// whatever page is showing, without moving it. If the page already has the
+// form (Transactions / Future Transactions) that copy is reused; otherwise
+// the form is mounted on its own (#txFormOverlayHost). After Save the page
+// behind is refreshed in place (_txRefreshBehind) so the new transaction
+// shows straight away.
+let _txFormFromPill = false;
 function txOpenNewFromPill() {
-  navigate('transactions');
-  if (typeof _txComboTab !== 'undefined' && _txComboTab !== 'transactions') {
-    txComboSetTab('transactions');
+  _txSaveToFuture = false;           // always a normal transaction (future dates still go to Future)
+  if (document.getElementById('txFormModal')) {
+    _txFormFromPill = true;
+    txShowNewForm();
+    return;
   }
+  _txOpenFormOverlay();
+}
+
+function _onAccountInquiry() {
+  return currentPage === 'account-inquiry' ||
+    (currentPage === 'account-tracker' && typeof _atTab !== 'undefined' && _atTab === 'account-inquiry');
+}
+
+// Mount the transaction form by itself (no Transactions page behind it).
+function _txOpenFormOverlay() {
+  _txRemoveFormOverlay();
+  window._acctPickerAccounts = query("SELECT id,code,name,hasSubAccounts FROM Account WHERE isActive=1 ORDER BY code ASC");
+  const subs = query("SELECT id,accountId,code,name FROM SubAccount WHERE isActive=1 ORDER BY name ASC");
+  window._txSubs = {};
+  subs.forEach(x => { (window._txSubs[x.accountId] = window._txSubs[x.accountId] || []).push(x); });
+  const ic = 'w-full border border-slate-300 rounded px-2 py-1.5 text-sm text-slate-800 focus:outline-none focus:ring-1 focus:ring-slate-400';
+  const host = document.createElement('div');
+  host.id = 'txFormOverlayHost';
+  host.innerHTML = _txFormModalHtml(ic);
+  document.body.appendChild(host);
+  _txFormFromPill = true;
   txShowNewForm();
+}
+function _txRemoveFormOverlay() {
+  document.getElementById('txFormOverlayHost')?.remove();
+}
+
+// Redraw the page behind the form after a pill save, keeping its state
+// (open panels, filters, scroll) where the page supports it. Pages that show
+// no transaction figures, or hold unsaved input (Ask chat, Settings,
+// Documents...), are left untouched.
+const _TX_NO_REFRESH_PAGES = ['ask', 'settings', 'roadmap', 'documents', 'shock-test', 'import-transactions'];
+function _txRefreshBehind() {
+  if (_onAccountInquiry()) { _renderAIPage(); return; }
+  if (currentPage === 'dashboard') { _renderDashboard(); return; }
+  if (currentPage === 'future-transactions') { _renderFTPage(); return; }
+  if (currentPage === 'transactions') {
+    if (_txComboTab === 'transactions') _renderTxPage();
+    else if (_txComboTab === 'future-transactions') _renderFTPage();
+    return;
+  }
+  if (_TX_NO_REFRESH_PAGES.includes(currentPage)) return;
+  // Everything else: re-render the same page and put the scroll back.
+  const scrollers = ['pageContent', 'atContent', 'fsContent', 'teContent', 'asContent', 'txComboContent']
+    .map(id => document.getElementById(id)).filter(Boolean)
+    .map(el => [el.id, el.scrollTop]);
+  const winY = window.scrollY;
+  navigate(currentPage);
+  scrollers.forEach(([id, top]) => { const el = document.getElementById(id); if (el) el.scrollTop = top; });
+  window.scrollTo(0, winY);
 }
 
 // ════════════════════════════════════════════════════════════
@@ -2599,6 +2738,7 @@ function buildBalanceMap(periods) {
 // NAVIGATION
 // ════════════════════════════════════════════════════════════
 function navigate(page) {
+  if (typeof _txRemoveFormOverlay === "function") _txRemoveFormOverlay();
   if (page === 'reports') page = 'ask';   // Reports now lives inside Ask
   if (typeof _askUndock === 'function') _askUndock();
   currentPage = page;
@@ -4199,71 +4339,7 @@ function _renderTxPage(container) {
 
     </div>
 
-    <!-- Transaction Form Modal (shared by New and Edit) -->
-    <div id="txFormModal" style="display:none"
-      onclick="if(event.target===this)txHideForm()"
-      class="fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-50 p-4">
-      <div class="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 space-y-4">
-        <div class="flex items-center justify-between">
-          <h2 id="txFormTitle" class="text-base font-semibold text-slate-900">New Transaction</h2>
-          <button onclick="txHideForm()" class="text-slate-400 hover:text-slate-700 text-xl leading-none">&times;</button>
-        </div>
-        <input type="hidden" id="txFormEditId" value="">
-        <div class="grid grid-cols-2 gap-4">
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">Date</label>
-            <input id="txFormDate" type="date" class="${ic}">
-          </div>
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">Amount</label>
-            <input id="txFormAmt" type="number" step="0.01" placeholder="0.00" class="${ic}">
-          </div>
-          <div class="col-span-2">
-            <label class="block text-xs text-slate-500 mb-1">Description</label>
-            <input id="txFormDesc" type="text" placeholder="Description" class="${ic}">
-          </div>
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">DR Account</label>
-            ${acctPickerHtml('formDrAcct', '', 'Search DR account\u2026', { subPickerId: 'formDrSub' })}
-            ${subPickerHtml('formDrSub', '', 'formDrAcct', '')}
-          </div>
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">CR Account</label>
-            ${acctPickerHtml('formCrAcct', '', 'Search CR account\u2026', { subPickerId: 'formCrSub' })}
-            ${subPickerHtml('formCrSub', '', 'formCrAcct', '')}
-          </div>
-          <div class="col-span-2">
-            <label class="block text-xs text-slate-500 mb-1">Notes <span class="text-slate-400">(optional)</span></label>
-            <input id="txFormNotes" type="text" placeholder="Optional" class="${ic}">
-          </div>
-          <div class="col-span-2">
-            <label class="flex items-center gap-2 cursor-pointer select-none">
-              <input id="txFormPending" type="checkbox" class="w-4 h-4 accent-slate-700">
-              <span class="text-sm text-slate-700">Pending Reconciliation</span>
-              <span class="text-xs text-slate-400">(posted, still to check &mdash; e.g. restaurant charge before tip)</span>
-            </label>
-          </div>
-          <div class="col-span-2" id="txFormPostingWrap">
-            <label class="flex items-center gap-2 cursor-pointer select-none">
-              <input id="txFormPendingPosting" type="checkbox" class="w-4 h-4 accent-orange-600">
-              <span class="text-sm text-slate-700">Pending Posting</span>
-              <span class="text-xs text-slate-400">(not counted in balances or reports until you untick it)</span>
-            </label>
-          </div>
-        </div>
-        <p id="txFormErr" style="display:none" class="text-xs text-red-500"></p>
-        <div class="flex gap-3 pt-1">
-          <button onclick="txSaveForm()"
-            class="flex-1 bg-slate-900 text-white py-2 rounded-lg text-sm font-medium hover:bg-slate-700 transition">
-            Save Transaction
-          </button>
-          <button onclick="txHideForm()"
-            class="px-4 border border-slate-300 rounded-lg text-sm text-slate-600 hover:bg-slate-50 transition">
-            Cancel
-          </button>
-        </div>
-      </div>
-    </div>
+    ${_txFormModalHtml(ic)}
 
     <!-- Refund / Return Modal -->
     <div id="txRefundModal" style="display:none"
@@ -4639,6 +4715,7 @@ function txStartEdit(id) {
   acctPickerRefreshSub('formCrSub', tx.crAccountId);
   if (tx.crSubId) acctPickerSetValue('formCrSub', tx.crSubId);
   _txClearFormErr();
+  _txFormPreviewUpdate();
   document.getElementById('txFormModal').style.display = 'flex';
 }
 
@@ -4798,6 +4875,102 @@ function rfSaveRefund() {
 }
 
 // ── Transaction form modal (shared by New and Edit) ────────
+// ── Amount formulas ──────────────────────────────────────────
+// The Amount box takes a number or a simple Excel-style formula, e.g.
+// "10*5+4*15-10*1" or "=(120+35.5)/2". Only numbers, + - * / and brackets
+// are allowed (a leading "=", "$" and thousands commas are ignored). Parsed
+// by hand, never eval'd. Returns a number rounded to cents, or NaN.
+function evalAmountFormula(text) {
+  let src = String(text == null ? '' : text).trim().replace(/^=/, '').replace(/[$,\s]/g, '');
+  if (!src) return NaN;
+  if (!/^[0-9.+\-*/()]+$/.test(src)) return NaN;
+  let i = 0;
+  const peek = () => src[i];
+  function num() {
+    const m = /^\d*\.?\d+|^\d+\.?/.exec(src.slice(i));
+    if (!m) throw 0;
+    i += m[0].length; return parseFloat(m[0]);
+  }
+  function factor() {
+    if (peek() === '+') { i++; return factor(); }
+    if (peek() === '-') { i++; return -factor(); }
+    if (peek() === '(') { i++; const v = expr(); if (peek() !== ')') throw 0; i++; return v; }
+    return num();
+  }
+  function term() {
+    let v = factor();
+    while (peek() === '*' || peek() === '/') {
+      const op = src[i++]; const r = factor();
+      if (op === '/' && r === 0) throw 0;
+      v = op === '*' ? v * r : v / r;
+    }
+    return v;
+  }
+  function expr() {
+    let v = term();
+    while (peek() === '+' || peek() === '-') { const op = src[i++]; const r = term(); v = op === '+' ? v + r : v - r; }
+    return v;
+  }
+  try {
+    const v = expr();
+    if (i !== src.length || !isFinite(v)) return NaN;
+    return Math.round(v * 100) / 100;
+  } catch (e) { return NaN; }
+}
+
+// ── Live balance preview under DR / CR ───────────────────────
+// Shows what each chosen account's balance will be once this transaction is
+// saved: P&L accounts (income / expense) for the transaction's period (PTD),
+// balance-sheet accounts inception to date. Posted transactions only; when
+// editing, the row's own saved amount is left out so it isn't counted twice.
+function _txAcctBalance(acctId, period, excludeId) {
+  const a = query('SELECT type, name FROM Account WHERE id=?', [acctId])[0];
+  if (!a) return null;
+  const isPL = a.type === 'INCOME' || a.type === 'EXPENSE';
+  const conds = []; const params = [acctId];
+  if (isPL) { conds.push('period=?'); params.push(period); }
+  if (excludeId) { conds.push('id<>?'); params.push(excludeId); }
+  const w = conds.length ? ' AND ' + conds.join(' AND ') : '';
+  const dr = +queryVal('SELECT COALESCE(SUM(amount),0) FROM "Transaction" WHERE drAccountId=?' + w, params) || 0;
+  const cr = +queryVal('SELECT COALESCE(SUM(amount),0) FROM "Transaction" WHERE crAccountId=?' + w, params) || 0;
+  const drNatural = a.type === 'ASSET' || a.type === 'EXPENSE';
+  return { type: a.type, isPL, drNatural, bal: drNatural ? dr - cr : cr - dr };
+}
+function _txFormPreviewUpdate() {
+  const amtEl = document.getElementById('txFormAmt');
+  if (!amtEl) return;
+  const raw = amtEl.value || '';
+  const amt = evalAmountFormula(raw);
+  const calc = document.getElementById('txFormAmtCalc');
+  if (calc) {
+    const isFormula = /[+\-*/()]/.test(raw.trim().replace(/^[=+-]/, ''));
+    if (isFormula) {
+      calc.style.display = '';
+      calc.innerHTML = isNaN(amt) ? '<span class="text-red-500">Not a valid formula</span>' : '= <strong>' + fmtCurrency(amt, 2) + '</strong>';
+    } else calc.style.display = 'none';
+  }
+  const date = document.getElementById('txFormDate')?.value || localYmd();
+  const period = date.slice(0, 4) + date.slice(5, 7);
+  const rawEdit = document.getElementById('txFormEditId')?.value || '';
+  const excludeId = rawEdit && !rawEdit.startsWith('FT:') ? rawEdit : '';
+  const notCounted = !!document.getElementById('txFormPendingPosting')?.checked;
+  const drId = acctPickerGetValue('formDrAcct'), crId = acctPickerGetValue('formCrAcct');
+  [['txFormDrPreview', drId, 'dr'], ['txFormCrPreview', crId, 'cr']].forEach(([elId, id, side]) => {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    const b = id ? _txAcctBalance(id, period, excludeId) : null;
+    if (!b) { el.style.display = 'none'; return; }
+    const a = isNaN(amt) ? 0 : amt;
+    const up = (side === 'dr') === b.drNatural;           // DR raises a debit-natural account
+    const after = notCounted ? b.bal : b.bal + (up ? a : -a);
+    const scope = b.isPL ? periodLabel(period) + ' PTD' : 'Balance';
+    const colour = after < 0 ? 'text-red-600' : 'text-slate-700';
+    el.style.display = '';
+    el.innerHTML = `<span class="text-slate-400">${scope} after save:</span> <strong class="${colour}">${fmtCurrency(after, 2)}</strong>`
+      + ` <span class="text-slate-400">(now ${fmtCurrency(b.bal, 2)}${notCounted ? ', not counted while Pending Posting' : ''})</span>`;
+  });
+}
+
 function txShowNewForm() {
   document.getElementById('txFormTitle').textContent = 'New Transaction';
   document.getElementById('txFormEditId').value      = '';
@@ -4812,6 +4985,7 @@ function txShowNewForm() {
   acctPickerRefreshSub('formDrSub', '');
   acctPickerRefreshSub('formCrSub', '');
   _txClearFormErr();
+  _txFormPreviewUpdate();
   document.getElementById('txFormModal').style.display = 'flex';
   setTimeout(() => document.getElementById('txFormDate')?.focus(), 50);
 }
@@ -4820,6 +4994,8 @@ function txHideForm() {
   const m = document.getElementById('txFormModal');
   if (m) m.style.display = 'none';
   _txClearFormErr();
+  _txRemoveFormOverlay();
+  _txFormFromPill = false;
 }
 
 function _txClearFormErr() {
@@ -4835,7 +5011,7 @@ function txSaveForm() {
 
   const date   = document.getElementById('txFormDate')?.value;
   const desc   = document.getElementById('txFormDesc')?.value?.trim();
-  const amt    = parseFloat(document.getElementById('txFormAmt')?.value);
+  const amt    = evalAmountFormula(document.getElementById('txFormAmt')?.value);
   const drId   = acctPickerGetValue('formDrAcct');
   const crId   = acctPickerGetValue('formCrAcct');
   const drSub  = acctPickerGetValue('formDrSub') || null;
@@ -4851,7 +5027,7 @@ function txSaveForm() {
 
   if (!date)                    return showErr('Date is required.');
   if (!desc)                    return showErr('Description is required.');
-  if (isNaN(amt) || amt < 0)   return showErr('Amount must be a positive number.');
+  if (isNaN(amt) || amt < 0)   return showErr('Amount must be a positive number or a formula like 10*5+4*15.');
   if (!drId)                    return showErr('DR Account is required — search and select from the list.');
   if (!crId)                    return showErr('CR Account is required — search and select from the list.');
   if (drId === crId && drSub === crSub) return showErr('DR and CR cannot be the same account and sub-account.');
@@ -4890,10 +5066,15 @@ function txSaveForm() {
         );
       }
     }
+    const fromPill = _txFormFromPill;
     txHideForm();
     syncAfterWrite();
     // Re-render the correct page
-    if (currentPage === 'future-transactions') { ftPage = 0; _renderFTPage(); }
+    if (fromPill) {
+      _txRefreshBehind();
+      showToast(date > localYmd() ? 'Saved to Future Transactions' : 'Transaction added');
+    }
+    else if (currentPage === 'future-transactions') { ftPage = 0; _renderFTPage(); }
     else { txPage = 0; _renderTxPage(); }
   } catch(e) { showErr('Error: ' + e.message); }
 }
@@ -10560,70 +10741,7 @@ function _renderFTPage(container) {
 
 
     <!-- Transaction Form Modal (shared with Transactions page) -->
-    <div id="txFormModal" style="display:none"
-      onclick="if(event.target===this)txHideForm()"
-      class="fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-50 p-4">
-      <div class="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 space-y-4">
-        <div class="flex items-center justify-between">
-          <h2 id="txFormTitle" class="text-base font-semibold text-slate-900">New Future Transaction</h2>
-          <button onclick="txHideForm()" class="text-slate-400 hover:text-slate-700 text-xl leading-none">&times;</button>
-        </div>
-        <input type="hidden" id="txFormEditId" value="">
-        <div class="grid grid-cols-2 gap-4">
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">Date</label>
-            <input id="txFormDate" type="date" class="${ic}">
-          </div>
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">Amount</label>
-            <input id="txFormAmt" type="number" step="0.01" placeholder="0.00" class="${ic}">
-          </div>
-          <div class="col-span-2">
-            <label class="block text-xs text-slate-500 mb-1">Description</label>
-            <input id="txFormDesc" type="text" placeholder="Description" class="${ic}">
-          </div>
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">DR Account</label>
-            ${acctPickerHtml('formDrAcct', '', 'Search DR account…', { subPickerId: 'formDrSub' })}
-            ${subPickerHtml('formDrSub', '', 'formDrAcct', '')}
-          </div>
-          <div>
-            <label class="block text-xs text-slate-500 mb-1">CR Account</label>
-            ${acctPickerHtml('formCrAcct', '', 'Search CR account…', { subPickerId: 'formCrSub' })}
-            ${subPickerHtml('formCrSub', '', 'formCrAcct', '')}
-          </div>
-          <div class="col-span-2">
-            <label class="block text-xs text-slate-500 mb-1">Notes <span class="text-slate-400">(optional)</span></label>
-            <input id="txFormNotes" type="text" placeholder="Optional" class="${ic}">
-          </div>
-          <div class="col-span-2">
-            <label class="flex items-center gap-2 cursor-pointer select-none">
-              <input id="txFormPending" type="checkbox" class="w-4 h-4 accent-slate-700">
-              <span class="text-sm text-slate-700">Pending Reconciliation</span>
-              <span class="text-xs text-slate-400">(posted, still to check)</span>
-            </label>
-          </div>
-          <div class="col-span-2">
-            <label class="flex items-center gap-2 cursor-pointer select-none">
-              <input id="txFormPendingPosting" type="checkbox" class="w-4 h-4 accent-orange-600">
-              <span class="text-sm text-slate-700">Pending Posting</span>
-              <span class="text-xs text-slate-400">(when it posts, keep it out of balances and reports until you untick it)</span>
-            </label>
-          </div>
-        </div>
-        <p id="txFormErr" style="display:none" class="text-xs text-red-500"></p>
-        <div class="flex gap-3 pt-1">
-          <button onclick="txSaveForm()"
-            class="flex-1 bg-slate-900 text-white py-2 rounded-lg text-sm font-medium hover:bg-slate-700 transition">
-            Save Transaction
-          </button>
-          <button onclick="txHideForm()"
-            class="px-4 border border-slate-300 rounded-lg text-sm text-slate-600 hover:bg-slate-50 transition">
-            Cancel
-          </button>
-        </div>
-      </div>
-    </div>`;
+    ${_txFormModalHtml(ic)}`;
 
   if (ftF.drId) { const el=document.getElementById('ftDrId-input')||document.querySelector('[data-wrapper-id="ftDrId"] .acct-picker-input'); }
   const descEl = document.getElementById('ftDesc');
@@ -10657,6 +10775,7 @@ function ftShowNewForm() {
   acctPickerSetValue('formDrAcct',''); acctPickerRefreshSub('formDrSub','');
   acctPickerSetValue('formCrAcct',''); acctPickerRefreshSub('formCrSub','');
   _txClearFormErr();
+  _txFormPreviewUpdate();
   document.getElementById('txFormModal').style.display = 'flex';
 }
 
@@ -10679,6 +10798,7 @@ function ftStartEdit(id) {
   acctPickerRefreshSub('formCrSub', tx.crAccountId);
   if (tx.crSubId) acctPickerSetValue('formCrSub', tx.crSubId);
   _txClearFormErr();
+  _txFormPreviewUpdate();
   document.getElementById('txFormModal').style.display = 'flex';
 }
 
