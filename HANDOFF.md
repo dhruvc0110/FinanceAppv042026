@@ -204,10 +204,12 @@ SectionLayout (section PK, items JSON, updatedAt)
 
 ```sql
 EquityLot (id PK, ticker, stockName, trxDate, period, qty, price, amount,
-           drAccountId, crAccountId, notes, linkedTxId, createdAt)
+           drAccountId, crAccountId, notes, linkedTxId, createdAt,
+           fees)       -- fees: buy commission (Dec 2026); price = (qty*price + fees)/qty
 EquityLotSale (id PK, lotId, trxDate, period, qty, price,
                proceeds, costBasis, gainLoss,
-               drAccountId, crAccountId, notes, linkedTxId, createdAt)
+               drAccountId, crAccountId, notes, linkedTxId, createdAt,
+               gainTxId, fees, feeTxId)  -- gainTxId: realized gain/loss entry; fees + feeTxId: sale fee posted as an expense (Dec 2026, ALTER in startApp)
 MarketPrice (ticker PK, price, isManual, updatedAt)
 ```
 
@@ -772,4 +774,5 @@ All decisions, rationale, and rejected alternatives are in `MEMORY.md` → "2026
 - **2026-11-30 (c)** — Pill "New transaction" opens the transaction form over whatever page is showing instead of jumping to Transactions (`txOpenNewFromPill`). Pages that already have the form (Transactions, Future Transactions) reuse it; others get it mounted in `#txFormOverlayHost` (`_txOpenFormOverlay`). After Save, `_txRefreshBehind()` redraws the page in place (Account Inquiry keeps its open panel, Dashboard its open tile, Transactions its filters; other pages re-render with scroll restored; Ask/Settings/Documents/Roadmap/Shock Test/Import are left alone). The modal markup lives in `_txFormModalHtml(ic)`.
 - **2026-11-30 (d)** — Transaction form: **Amount accepts formulas** (`evalAmountFormula`: numbers, + - * / and brackets, optional leading "=", "$" and commas ignored; hand-written parser, no eval). A "= $X" line shows under the box. **Live balance preview** under DR and CR (`_txFormPreviewUpdate` / `_txAcctBalance`): balance after save, P&L accounts for the transaction's period (PTD), balance-sheet accounts inception to date; posted rows only, the edited row's saved amount excluded, and no change shown while Pending Posting is ticked. The Future Transactions page now uses the shared `_txFormModalHtml` instead of its own copy.
 - **2026-11-30 (e)** — Amount boxes use the normal text keyboard (the phone decimal pad had no + * / keys, so formulas couldn't be typed there). Negative amounts are allowed on the transaction form, Repeatable templates and Play. The template, Play and Refund amount boxes take formulas too (Refund still has to be above zero).
-
+- **2026-12-01** — **Realized gains and losses reach the books.** A sale used to post one "Sell T" entry for the full proceeds (DR cash / CR investment), so the investment account drifted from cost and the P&L never saw the gain. `eqSaveSell` now posts "Sell T" for min(proceeds, cost basis) and a second entry for the difference: gain = DR cash / CR gain-loss account, loss = DR gain-loss account / CR investment, described `Realized gain - T` / `Realized loss - T`, id in `EquityLotSale.gainTxId`. The gain-loss account is picked on the Record Sale form (default key `sellGl` in Settings → Default accounts); if none is set, `_eqEnsureGainLossAcct()` creates INCOME account code `RGL` "Realized Gain/Loss on Investments" (role NULL, so it is on the P&L; a loss shows as negative income). Cost basis is still the lot the user picks (specific lot). Reverse sale deletes both entries. **Past sales are left as recorded** (Dhruv, 2026-12-01): sales with no `gainTxId` keep their single full-proceeds entry, so the investment account is still off by their gains and they're not on the P&L.
+- **2026-12-01 (b)** — **Brokerage fees.** Buy / Vest: new Fees box; Total Cost = qty × price + fees (still editable) is what posts, and the lot's `price` is stored as Total Cost / qty, so buy fees are in the cost basis everywhere (sales, unrealized gain, Ask). Record Sale (Dhruv: the fee must be an expense): new Fees box and Fees Account picker (default key `sellFee`, Settings → Default accounts). The fee posts as its own entry `Sale fee - T`, DR fees expense / CR cash, id in `EquityLotSale.feeTxId`; proceeds and realized gain stay gross (qty × price − basis). Cash net = proceeds − fee. A fee with no expense account picked is refused. Reverse sale deletes the fee entry too.
