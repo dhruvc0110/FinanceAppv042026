@@ -14705,21 +14705,6 @@ query(`SELECT ticker FROM MarketPrice WHERE isManual=1`)
   const realizedGL  = +(queryVal(`SELECT COALESCE(SUM(CAST(gainLoss AS REAL)),0) FROM EquityLotSale`)||0);
   const realGLStr   = (realizedGL>=0?'+':'')+fmtCurrency(realizedGL,2);
   const realGLCls   = realizedGL>=0?'text-green-700':'text-red-600';
-  // Past sales that predate realized gain/loss posting (see _eqLegacySales)
-  let legacyBanner = '';
-  if (!window._eqReviewMode) {
-    try {
-      const leg = _eqLegacySales();
-      const fixable = leg.filter(r => !r.reason);
-      if (fixable.length) {
-        const lgl = fixable.reduce((a, r) => a + r.gainLoss, 0);
-        legacyBanner = `<div class="flex items-center justify-between gap-3 flex-wrap bg-amber-50 border border-amber-200 rounded-lg px-4 py-3">
-          <p class="text-sm text-amber-900">${fixable.length} past sale${fixable.length!==1?'s':''} ${fixable.length!==1?'have':'has'} a realized ${lgl>=0?'gain':'loss'} of ${fmtCurrency(Math.abs(lgl),2)} that isn't in your books yet.</p>
-          <button onclick="eqOpenLegacyFix()" class="bg-slate-900 text-white px-3 py-1.5 rounded text-sm font-medium hover:bg-slate-700">Review and fix</button>
-        </div>`;
-      }
-    } catch(e) { console.warn('legacy sales check:', e.message); }
-  }
   let tabContent = '';
   if      (equityTab==='summary')    tabContent = summaryTab();
   else if (equityTab==='lots')       tabContent = lotsOnHandTab();
@@ -14756,7 +14741,6 @@ query(`SELECT ticker FROM MarketPrice WHERE isManual=1`)
         </div>
       </div>
 
-      ${legacyBanner}
       <div class="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div class="flex border-b border-slate-200 overflow-x-auto">
           ${tabBtn('summary','Summary')}
@@ -16181,134 +16165,6 @@ function eqSaveSell() {
   } catch(e) { try { db.run('ROLLBACK'); } catch(_) {} showErr('Error: ' + e.message); }
 }
 
-// ── Past sales recorded before gain/loss posting ────────────
-// Those sales posted the whole proceeds as one "Sell T" entry against the
-// investment account. Fixing one shrinks that entry to min(proceeds, basis)
-// and adds the gain/loss entry dated on the sale. A register entry shared by
-// several lot sales (older multi-lot sales) is fixed as a group. Sales whose
-// entry no longer matches the recorded proceeds (edited by hand) or whose
-// month is locked are listed but left alone.
-function _eqLegacySales() {
-  const rows = query(`${TX_ALL}
-    SELECT s.id, s.lotId, s.trxDate, s.period, CAST(s.qty AS REAL) AS qty,
-      CAST(s.proceeds AS REAL) AS proceeds, CAST(s.costBasis AS REAL) AS costBasis,
-      CAST(s.gainLoss AS REAL) AS gainLoss, s.drAccountId, s.crAccountId, s.notes, s.linkedTxId,
-      el.ticker, t.id AS txId, CAST(t.amount AS REAL) AS txAmount, t.period AS txPeriod,
-      t.drAccountId AS txDr, t.crAccountId AS txCr
-    FROM EquityLotSale s
-    LEFT JOIN EquityLot el ON el.id = s.lotId
-    LEFT JOIN "Transaction" t ON t.id = s.linkedTxId
-    WHERE (s.gainTxId IS NULL OR s.gainTxId = '')
-      AND ABS(COALESCE(CAST(s.gainLoss AS REAL),0)) >= 0.005
-    ORDER BY s.trxDate, s.id`);
-  const groups = new Map();
-  rows.forEach(r => {
-    const k = r.linkedTxId || ('__none__' + r.id);
-    if (!groups.has(k)) groups.set(k, []);
-    groups.get(k).push(r);
-  });
-  const out = [];
-  groups.forEach(g => {
-    const r0 = g[0];
-    const sumProceeds = _eqCents(g.reduce((a, r) => a + (r.proceeds || 0), 0));
-    let reason = '';
-    if (!r0.txId) reason = 'Its entry in Transactions was deleted';
-    else if (Math.abs(_eqCents(r0.txAmount) - sumProceeds) > 0.01) reason = 'Its entry in Transactions was changed by hand';
-    else if (_eqPeriodLocked(r0.period) || _eqPeriodLocked(r0.txPeriod)) reason = periodLabel(r0.period) + ' is locked';
-    g.forEach(r => out.push(Object.assign({}, r, { reason, groupKey: r0.linkedTxId || r.id })));
-  });
-  return out;
-}
-
-function eqOpenLegacyFix() {
-  const rows = _eqLegacySales();
-  let m = document.getElementById('eqLegacyModal');
-  if (!m) {
-    m = document.createElement('div');
-    m.id = 'eqLegacyModal';
-    m.className = 'fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-50 p-4';
-    m.onclick = e => { if (e.target === m) m.remove(); };
-    document.body.appendChild(m);
-  }
-  const ok = rows.filter(r => !r.reason);
-  const okGL = ok.reduce((a, r) => a + r.gainLoss, 0);
-  const sign = v => (v >= 0 ? '+' : '') + fmtCurrency(v, 2);
-  const glCls = v => v >= 0 ? 'text-green-700' : 'text-red-600';
-  m.innerHTML = `
-    <div class="bg-white rounded-xl shadow-xl w-full max-w-2xl p-6 space-y-3 max-h-[90vh] overflow-y-auto">
-      <div class="flex items-center justify-between">
-        <h2 class="text-base font-semibold text-slate-900">Post gains and losses for past sales</h2>
-        <button onclick="document.getElementById('eqLegacyModal').remove()" class="text-slate-400 hover:text-slate-700 text-xl">&times;</button>
-      </div>
-      <p class="text-sm text-slate-600">These sales were recorded before FinApp posted realized gains and losses. Each one credited your investment account with the full sale proceeds. Fixing a sale changes its "Sell" entry to the cost basis and adds a gain or loss entry on the sale date, so your investment balance goes back to cost and the gain or loss shows on the P&amp;L for that month. Reversing the sale later removes both entries.</p>
-      ${rows.length ? `
-      <div class="overflow-x-auto border border-slate-200 rounded-lg">
-        <table class="w-full text-sm">
-          <thead class="bg-slate-50"><tr>
-            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase">Date</th>
-            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase">Ticker</th>
-            <th class="px-3 py-2 text-right text-xs font-semibold text-slate-500 uppercase">Proceeds</th>
-            <th class="px-3 py-2 text-right text-xs font-semibold text-slate-500 uppercase">Cost Basis</th>
-            <th class="px-3 py-2 text-right text-xs font-semibold text-slate-500 uppercase">Gain / Loss</th>
-            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 uppercase">Status</th>
-          </tr></thead>
-          <tbody>${rows.map(r => `<tr class="border-t border-slate-100">
-            <td class="px-3 py-1.5 whitespace-nowrap">${fmtDate(r.trxDate)}</td>
-            <td class="px-3 py-1.5">${escHtml(r.ticker || '')}</td>
-            <td class="px-3 py-1.5 text-right">${fmtCurrency(r.proceeds, 2)}</td>
-            <td class="px-3 py-1.5 text-right">${fmtCurrency(r.costBasis, 2)}</td>
-            <td class="px-3 py-1.5 text-right ${glCls(r.gainLoss)}">${sign(r.gainLoss)}</td>
-            <td class="px-3 py-1.5 text-xs ${r.reason ? 'text-amber-700' : 'text-slate-500'}">${r.reason ? escHtml(r.reason) + ', skipped' : 'Will be fixed'}</td>
-          </tr>`).join('')}</tbody>
-        </table>
-      </div>` : '<p class="text-sm text-slate-500">Every sale already has its gain or loss posted.</p>'}
-      <div>
-        <label class="block text-xs text-slate-500 mb-1">Gain / Loss Account <span class="text-slate-400">(income)</span></label>
-        <div id="eqLegacyGlWrap"></div>
-      </div>
-      <p id="eqLegacyErr" style="display:none" class="text-xs text-red-500"></p>
-      <div class="flex gap-3 pt-1">
-        ${ok.length ? `<button onclick="eqApplyLegacyFix()" class="flex-1 bg-slate-900 text-white py-2 rounded-lg text-sm font-medium hover:bg-slate-700">Fix ${ok.length} sale${ok.length !== 1 ? 's' : ''} (${sign(okGL)})</button>` : ''}
-        <button onclick="document.getElementById('eqLegacyModal').remove()" class="px-4 border border-slate-300 rounded-lg text-sm text-slate-600 hover:bg-slate-50">${ok.length ? 'Cancel' : 'Close'}</button>
-      </div>
-    </div>`;
-  window._acctPickerAccounts = query("SELECT id,code,name,hasSubAccounts FROM Account WHERE isActive=1 ORDER BY code ASC");
-  document.getElementById('eqLegacyGlWrap').innerHTML = acctPickerHtml('eqLegacyGl', _eqDefaultGainLossAcct(), 'Realized Gain/Loss (created if blank)…', { isFilter: true });
-}
-
-function eqApplyLegacyFix() {
-  const errEl = document.getElementById('eqLegacyErr');
-  const showErr = msg => { if (errEl) { errEl.textContent = msg; errEl.style.display = 'block'; } };
-  const ok = _eqLegacySales().filter(r => !r.reason);
-  if (!ok.length) return showErr('Nothing left to fix.');
-  let glId = acctPickerGetValue('eqLegacyGl');
-  const now = new Date().toISOString();
-  try {
-    db.run('BEGIN');
-    if (!glId) glId = _eqEnsureGainLossAcct();
-    const groups = new Map();
-    ok.forEach(r => { if (!groups.has(r.groupKey)) groups.set(r.groupKey, []); groups.get(r.groupKey).push(r); });
-    let fixed = 0;
-    groups.forEach(g => {
-      const r0 = g[0];
-      if (glId === r0.txDr || glId === r0.txCr) throw new Error('The gain/loss account must be different from the cash and investment accounts on the sale.');
-      // The "Sell" entry keeps the part of each sale that is neither gain nor loss.
-      const newAmt = _eqCents(g.reduce((a, r) => a + Math.min(r.proceeds, r.costBasis), 0));
-      db.run('UPDATE "Transaction" SET amount=?, updatedAt=? WHERE id=?', [newAmt, now, r0.txId]);
-      g.forEach(r => {
-        const gainTxId = _eqPostGainLossTx({ ticker: r.ticker || '', trxDate: r.trxDate, period: r.period,
-          gainLoss: r.gainLoss, cashId: r0.txDr, invId: r0.txCr, glId, notes: r.notes, now });
-        db.run('UPDATE EquityLotSale SET gainTxId=? WHERE id=?', [gainTxId || null, r.id]);
-        fixed++;
-      });
-    });
-    db.run('COMMIT');
-    syncAfterWrite();
-    document.getElementById('eqLegacyModal')?.remove();
-    _eqRerender();
-    if (typeof showToast === 'function') showToast(`Posted gains and losses for ${fixed} past sale${fixed !== 1 ? 's' : ''}.`);
-  } catch(e) { try { db.run('ROLLBACK'); } catch(_) {} showErr('Fix failed: ' + e.message); }
-}
 // ════════════════════════════════════════════════════════════
 // GLOBAL CONTROLS — Font Size & Dark Mode
 // ════════════════════════════════════════════════════════════
