@@ -1800,6 +1800,7 @@ function acctPickerSelect(optEl) {
 }
 // Lets a form react when one of its account pickers changes.
 function _apChanged(wrapperId) {
+  if (wrapperId === 'formDrAcct' && typeof _txFormLoanDefaults === 'function') _txFormLoanDefaults();
   if ((wrapperId === 'formDrAcct' || wrapperId === 'formCrAcct') && typeof _txFormPreviewUpdate === 'function') _txFormPreviewUpdate();
   if (wrapperId === 'repDrAcct' && typeof _repLoanToggleUpdate === 'function') _repLoanToggleUpdate();
 }
@@ -2097,6 +2098,10 @@ function startApp() {
       status TEXT NOT NULL DEFAULT 'ACTIVE',
       createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)`);
   } catch(e) { console.warn('Loan init:', e.message); }
+  // Loan details + defaults for the payment form (pay-from account, amount, day).
+  for (const col of ['paymentAccountId TEXT', 'monthlyPayment REAL', 'paymentDay INTEGER', 'lender TEXT', 'notes TEXT']) {
+    try { db.run(`ALTER TABLE Loan ADD COLUMN ${col}`); } catch(e) { /* already there */ }
+  }
   for (const tbl of ['RepeatableTransaction', 'FutureTransaction']) {
     try { db.run(`ALTER TABLE ${tbl} ADD COLUMN loanSplit INTEGER NOT NULL DEFAULT 0`); }
     catch(e) { /* column already exists — safe to ignore */ }
@@ -5460,13 +5465,54 @@ function _repPlayLoan(r) {
   _txFormPreviewUpdate();
 }
 
+// DR just became a loan account: fill the loan's pay-from account, payment
+// amount and a description into the form where those are still empty
+// (never overwrites what was typed).
+function _txFormLoanDefaults() {
+  const rawEdit = document.getElementById('txFormEditId')?.value || '';
+  if (rawEdit) return;
+  const loan = _loanForAccount(acctPickerGetValue('formDrAcct'));
+  if (!loan) return;
+  if (loan.paymentAccountId && !acctPickerGetValue('formCrAcct')) {
+    acctPickerSetValue('formCrAcct', loan.paymentAccountId);
+    acctPickerRefreshSub('formCrSub', loan.paymentAccountId);
+  }
+  const amtEl = document.getElementById('txFormAmt');
+  if (amtEl && !amtEl.value.trim() && Number(loan.monthlyPayment) > 0) amtEl.value = loan.monthlyPayment;
+  const descEl = document.getElementById('txFormDesc');
+  if (descEl && !descEl.value.trim()) descEl.value = loan.name + ' payment';
+}
+
+// Pay button on the Loans screen: open the transaction form pre-filled
+// with the loan's defaults (this month's payment day, amount, accounts).
+function loanPay(id) {
+  const loan = query('SELECT * FROM Loan WHERE id=?', [id])[0];
+  if (!loan) return;
+  if (document.getElementById('txFormModal')) { _txFormFromPill = true; txShowNewForm(); }
+  else _txOpenFormOverlay();
+  document.getElementById('txFormTitle').textContent = 'Pay: ' + loan.name;
+  const now = new Date();
+  let date = localYmd();
+  if (loan.paymentDay) {
+    const dom = _resolveDom(+loan.paymentDay, now.getFullYear(), now.getMonth());
+    if (dom) date = new Date(now.getFullYear(), now.getMonth(), dom).toLocaleDateString('en-CA');
+  }
+  document.getElementById('txFormDate').value = date;
+  document.getElementById('txFormAmt').value  = Number(loan.monthlyPayment) > 0 ? loan.monthlyPayment : '';
+  document.getElementById('txFormDesc').value = loan.name + ' payment';
+  acctPickerSetValue('formDrAcct', loan.loanAccountId); acctPickerRefreshSub('formDrSub', loan.loanAccountId);
+  if (loan.paymentAccountId) { acctPickerSetValue('formCrAcct', loan.paymentAccountId); acctPickerRefreshSub('formCrSub', loan.paymentAccountId); }
+  _txFormPreviewUpdate();
+}
+
 // ── Settings › Loans tab ─────────────────────────────────────
 function loansTab() {
   let loans = [];
   try {
     loans = query(`SELECT l.*, la.code AS lCode, la.name AS lName, ia.code AS iCode, ia.name AS iName,
-        ea.code AS eCode, ea.name AS eName
+        ea.code AS eCode, ea.name AS eName, pa.code AS pCode, pa.name AS pName
       FROM Loan l
+      LEFT JOIN Account pa ON l.paymentAccountId=pa.id
       LEFT JOIN Account la ON l.loanAccountId=la.id
       LEFT JOIN Account ia ON l.interestAccountId=ia.id
       LEFT JOIN Account ea ON l.escrowAccountId=ea.id
@@ -5478,8 +5524,9 @@ function loansTab() {
     const bal = _loanBalanceBefore(l, '9999-12-31');
     const nextInt = _loanRound(Math.max(bal, 0) * (Number(l.annualRate) || 0) / 1200);
     return `<tr class="border-t border-slate-100 hover:bg-slate-50 ${active ? '' : 'opacity-50'}">
-      <td class="px-3 py-2 text-sm font-medium text-slate-800">${escHtml(l.name)}</td>
+      <td class="px-3 py-2 text-sm font-medium text-slate-800">${escHtml(l.name)}${l.lender ? `<div class="text-xs font-normal text-slate-400">${escHtml(l.lender)}</div>` : ''}</td>
       <td class="px-3 py-2 text-sm text-slate-600">${escHtml(l.lCode || '')} ${escHtml(l.lName || '—')}</td>
+      <td class="px-3 py-2 text-sm text-slate-600">${Number(l.monthlyPayment) > 0 ? fmtCurrency(+l.monthlyPayment, 2) : '—'}${l.paymentDay ? ' on day ' + _domDisplay(l.paymentDay) : ''}${l.pName ? `<div class="text-xs text-slate-400">from ${escHtml(l.pCode || '')} ${escHtml(l.pName)}</div>` : ''}</td>
       <td class="px-3 py-2 text-sm text-slate-600">${escHtml(l.iCode || '')} ${escHtml(l.iName || '—')}</td>
       <td class="px-3 py-2 text-sm text-right text-slate-700">${(Number(l.annualRate) || 0).toLocaleString(undefined, { maximumFractionDigits: 3 })}%</td>
       <td class="px-3 py-2 text-sm text-slate-600">${l.escrowAccountId ? fmtCurrency(+l.escrowAmount || 0, 2) + ' to ' + escHtml(l.eName || '') : '—'}</td>
@@ -5487,6 +5534,7 @@ function loansTab() {
       <td class="px-3 py-2 text-sm text-right text-slate-700">${fmtCurrency(nextInt, 2)}</td>
       <td class="px-3 py-2 text-center"><span class="text-xs px-1.5 py-0.5 rounded font-medium ${active ? 'bg-green-100 text-green-700' : 'bg-slate-100 text-slate-500'}">${active ? 'ACTIVE' : 'CLOSED'}</span></td>
       <td class="px-3 py-2 text-right whitespace-nowrap">
+        ${active ? `<button onclick="loanPay('${l.id}')" class="text-xs text-blue-600 hover:text-blue-800 mr-2" title="Record a payment">&#9654; Pay</button>` : ''}
         <button onclick="loanShowModal('${l.id}')" class="text-xs text-slate-400 hover:text-slate-800 mr-2">Edit</button>
         <button onclick="loanDelete('${l.id}')" class="text-xs text-red-400 hover:text-red-600">Del</button>
       </td>
@@ -5495,16 +5543,16 @@ function loansTab() {
   const th = (t, r) => `<th class="px-3 py-2.5 text-${r ? 'right' : 'left'} text-xs font-semibold text-slate-500 uppercase tracking-wide">${t}</th>`;
   return `<div class="space-y-4">
     <div class="flex items-start justify-between gap-3">
-      <p class="text-sm text-slate-500">Set up a car loan or mortgage once. When a payment's DR account is the loan account, the transaction form splits it: principal reduces the loan, interest goes to the interest expense account, and escrow (if any) to its own account. Interest is estimated as balance &times; rate &divide; 12 and can be changed to match the statement.</p>
+      <p class="text-sm text-slate-500">Set up a car loan or mortgage once, with its accounts and payment details. Use Pay to record a payment, or pick the loan account as DR on any transaction: the form fills in the loan's defaults and splits the payment: principal reduces the loan, interest goes to the interest expense account, and escrow (if any) to its own account. Interest is estimated as balance &times; rate &divide; 12 and can be changed to match the statement.</p>
       <button onclick="loanShowModal('')" class="flex-shrink-0 bg-slate-900 text-white px-3 py-1.5 rounded text-sm font-medium hover:bg-slate-700">+ Add Loan</button>
     </div>
     <div class="rounded-lg border border-slate-200 overflow-x-auto">
-      <table class="w-full min-w-[900px]">
+      <table class="w-full min-w-[1050px]">
         <thead class="bg-slate-50 border-b border-slate-200"><tr>
-          ${th('Loan')}${th('Loan account')}${th('Interest account')}${th('Rate', 1)}${th('Escrow')}${th('Balance', 1)}${th('Next interest', 1)}
+          ${th('Loan')}${th('Loan account')}${th('Payment')}${th('Interest account')}${th('Rate', 1)}${th('Escrow')}${th('Balance', 1)}${th('Next interest', 1)}
           <th class="px-3 py-2.5 text-center text-xs font-semibold text-slate-500 uppercase tracking-wide">Status</th><th></th>
         </tr></thead>
-        <tbody>${loans.length ? rows : '<tr><td colspan="9" class="px-3 py-6 text-center text-sm text-slate-400">No loans set up yet</td></tr>'}</tbody>
+        <tbody>${loans.length ? rows : '<tr><td colspan="10" class="px-3 py-6 text-center text-sm text-slate-400">No loans set up yet</td></tr>'}</tbody>
       </table>
     </div>
   </div>`;
@@ -5533,12 +5581,30 @@ function loanShowModal(id) {
           <input id="loanName" type="text" placeholder="e.g. Car loan, Mortgage" value="${escHtml(l?.name || '')}" class="${IC}">
         </div>
         <div>
+          <label class="block text-xs text-slate-500 mb-1">Lender <span class="text-slate-400">(optional)</span></label>
+          <input id="loanLender" type="text" placeholder="e.g. Chase" value="${escHtml(l?.lender || '')}" class="${IC}">
+        </div>
+        <div>
           <label class="block text-xs text-slate-500 mb-1">Loan account <span class="text-slate-400">(the LIABILITY account the loan balance is in)</span></label>
           ${acctPickerHtml('loanAcct', l?.loanAccountId || '', 'Search loan account…', {})}
         </div>
         <div>
           <label class="block text-xs text-slate-500 mb-1">Interest account <span class="text-slate-400">(EXPENSE account for the interest)</span></label>
           ${acctPickerHtml('loanIntAcct', l?.interestAccountId || '', 'Search interest expense account…', {})}
+        </div>
+        <div>
+          <label class="block text-xs text-slate-500 mb-1">Pay-from account <span class="text-slate-400">(default CR, e.g. checking)</span></label>
+          ${acctPickerHtml('loanPayAcct', l?.paymentAccountId || '', 'Search pay-from account…', {})}
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">Monthly payment <span class="text-slate-400">(default amount)</span></label>
+            <input id="loanPmt" type="text" inputmode="decimal" placeholder="0.00" value="${l && l.monthlyPayment ? escHtml(String(l.monthlyPayment)) : ''}" class="${IC}">
+          </div>
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">Payment day</label>
+            <select id="loanDay" class="${IC}">${_domOptions(l?.paymentDay || null)}</select>
+          </div>
         </div>
         <div class="grid grid-cols-2 gap-3">
           <div>
@@ -5567,6 +5633,10 @@ function loanShowModal(id) {
           </div>
         </div>
       </div>
+      <div>
+        <label class="block text-xs text-slate-500 mb-1">Notes <span class="text-slate-400">(optional, e.g. loan number, term, end date)</span></label>
+        <input id="loanNotes" type="text" value="${escHtml(l?.notes || '')}" class="${IC}">
+      </div>
       <p id="loanErr" style="display:none" class="text-xs text-red-500"></p>
       <div class="flex gap-3 pt-1">
         <button onclick="loanSave()" class="flex-1 bg-slate-900 text-white py-2 rounded-lg text-sm font-medium hover:bg-slate-700">Save</button>
@@ -5587,27 +5657,38 @@ function loanSave() {
   const escRaw = document.getElementById('loanEscAmt').value.trim();
   const escAmt = escRaw ? evalAmountFormula(escRaw) : 0;
   const status = document.getElementById('loanStatus').value;
+  const lender = document.getElementById('loanLender').value.trim() || null;
+  const payId  = acctPickerGetValue('loanPayAcct') || null;
+  const pmtRaw = document.getElementById('loanPmt').value.trim();
+  const pmt    = pmtRaw ? evalAmountFormula(pmtRaw) : null;
+  const pDay   = parseInt(document.getElementById('loanDay').value) || null;
+  const lNotes = document.getElementById('loanNotes').value.trim() || null;
   if (!name)   return showErr('Name is required.');
+  if (pmtRaw && (isNaN(pmt) || pmt < 0)) return showErr('Monthly payment must be zero or more.');
   if (!acctId) return showErr('Loan account is required — search and select from the list.');
   if (!intId)  return showErr('Interest account is required — search and select from the list.');
   if (acctId === intId) return showErr('The loan account and interest account must be different.');
   if (isNaN(rate) || rate < 0 || rate > 100) return showErr('Annual interest rate must be a number from 0 to 100.');
   if (isNaN(escAmt) || escAmt < 0) return showErr('Escrow per payment must be zero or more.');
   if (escAmt > 0 && !escId) return showErr('Pick an escrow account, or clear the escrow amount.');
+  if (payId && (payId === acctId || payId === intId)) return showErr('The pay-from account must be different from the loan and interest accounts.');
   if (escId && (escId === acctId || escId === intId)) return showErr('The escrow account must be different from the loan and interest accounts.');
   if (status === 'ACTIVE') {
     const clash = queryVal(`SELECT COUNT(*) FROM Loan WHERE loanAccountId=? AND status='ACTIVE' AND id<>?`, [acctId, id || '']);
     if (clash) return showErr('Another active loan already uses this loan account.');
   }
   const now = new Date().toISOString();
+  const lid = id || genId();
   try {
     if (id) {
       db.run(`UPDATE Loan SET name=?, loanAccountId=?, interestAccountId=?, annualRate=?, escrowAccountId=?, escrowAmount=?, status=?, updatedAt=? WHERE id=?`,
         [name, acctId, intId, rate, escId, escId ? escAmt : null, status, now, id]);
     } else {
       db.run(`INSERT INTO Loan (id,name,loanAccountId,interestAccountId,annualRate,escrowAccountId,escrowAmount,status,createdAt,updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        [genId(), name, acctId, intId, rate, escId, escId ? escAmt : null, status, now, now]);
+        [lid, name, acctId, intId, rate, escId, escId ? escAmt : null, status, now, now]);
     }
+    db.run('UPDATE Loan SET lender=?, paymentAccountId=?, monthlyPayment=?, paymentDay=?, notes=? WHERE id=?',
+      [lender, payId, pmt, pDay, lNotes, lid]);
     syncAfterWrite();
     document.getElementById('loanModal')?.remove();
     settingsTab = 'loans';

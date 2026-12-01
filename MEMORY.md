@@ -11,7 +11,7 @@ Read at the start of every session. Append, don't rewrite. Each entry: what / wh
 - **Why:** Dhruv asked for loan payments (car loan, mortgage) to post as two legs, principal against the liability and interest as an expense. Payments repeat monthly, so a stored rate lets Repeatable templates and Future Transactions split themselves when they post.
 - **Escrow:** included as an optional third leg because a mortgage payment usually carries tax and insurance; without it the principal would be overstated.
 - **Rejected:** a full amortization schedule (lenders' daily-interest maths varies; estimate + edit to the statement is simpler); using `linkedTxId` to tie the legs (it is the Refund parent pointer); splitting every row with a loan DR automatically (extra principal payments must post whole, so it's an explicit tick/flag).
-- **Open:** the decision card offered "type the interest each time" as the alternative; the build follows the recommended option until Dhruv answers.
+- **Dhruv's choice:** he first tapped "type the interest each time", then a minute later asked to stick with the loan setup and make it a screen where he adds the loan's details and default accounts. So: loan setup stays, and it also stores lender, pay-from account, monthly payment, payment day and notes, which pre-fill the payment form (Pay button on the Loans screen, or picking the loan account as DR). Interest stays editable on the form.
 
 ---
 
