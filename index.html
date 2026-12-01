@@ -2237,6 +2237,11 @@ function startApp() {
   // loss (Dec 2026). NULL on sales recorded before then, which posted the full
   // proceeds against the investment account in one entry.
   try { db.run('ALTER TABLE EquityLotSale ADD COLUMN gainTxId TEXT'); } catch(e) {}
+  // fees: brokerage fee / commission. On a buy it is part of the cost basis
+  // (EquityLot.price is stored as total cost / qty); on a sale it reduces the
+  // proceeds (EquityLotSale.proceeds is net of it).
+  try { db.run('ALTER TABLE EquityLot ADD COLUMN fees REAL'); } catch(e) {}
+  try { db.run('ALTER TABLE EquityLotSale ADD COLUMN fees REAL'); } catch(e) {}
 
   // Ensure NotificationConfig table exists
   try {
@@ -14787,7 +14792,12 @@ query(`SELECT ticker FROM MarketPrice WHERE isManual=1`)
               oninput="eqBuyCalcAmount()">
           </div>
           <div>
-            <label class="block text-xs text-slate-500 mb-1">Total Amount</label>
+            <label class="block text-xs text-slate-500 mb-1">Fees <span class="text-slate-400">(commission)</span></label>
+            <input id="eqBuyFees" type="number" min="0" step="any" class="${MC}" placeholder="0.00"
+              oninput="eqBuyCalcAmount()">
+          </div>
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">Total Cost <span class="text-slate-400">(incl. fees)</span></label>
             <input id="eqBuyAmount" type="number" min="0" step="any" class="${MC}" placeholder="auto">
           </div>
           <div>
@@ -14842,6 +14852,11 @@ query(`SELECT ticker FROM MarketPrice WHERE isManual=1`)
               oninput="eqSellUpdatePreview()">
           </div>
           <div>
+            <label class="block text-xs text-slate-500 mb-1">Fees <span class="text-slate-400">(commission)</span></label>
+            <input id="eqSellFees" type="number" min="0" step="any" class="${MC}" placeholder="0.00"
+              oninput="eqSellUpdatePreview()">
+          </div>
+          <div class="col-span-2">
             <label class="block text-xs text-slate-500 mb-1">Notes</label>
             <input id="eqSellNotes" type="text" class="${MC}" placeholder="optional">
           </div>
@@ -15807,6 +15822,7 @@ function eqOpenBuyModal(prefillTicker) {
   modalDiv.querySelector('#eqBuyQty').value            = '';
   modalDiv.querySelector('#eqBuyPrice').value          = '';
   modalDiv.querySelector('#eqBuyAmount').value         = '';
+  modalDiv.querySelector('#eqBuyFees').value           = '';
   modalDiv.querySelector('#eqBuyNotes').value          = '';
   modalDiv.querySelector('#eqBuyTickerList').innerHTML = tickerOpts;
 
@@ -15845,6 +15861,7 @@ function eqOpenSellModal(lotId) {
   modalDiv.querySelector('#eqSellQty').value      = '';
   modalDiv.querySelector('#eqSellPrice').value    = '';
   modalDiv.querySelector('#eqSellNotes').value    = '';
+  modalDiv.querySelector('#eqSellFees').value     = '';
   modalDiv.querySelector('#eqSellPreview').innerHTML = '';
 
   document.getElementById('eqSellDrWrap').innerHTML = acctPickerHtml('eqSellDr',_defAcct('sellDr'),'DR account (cash received)\u2026',{isFilter:true});
@@ -15973,7 +15990,8 @@ function eqBuyCalcAmount() {
   if (!modal) return;
   const qty   = parseFloat(modal.querySelector('#eqBuyQty').value)   || 0;
   const price = parseFloat(modal.querySelector('#eqBuyPrice').value) || 0;
-  if (qty > 0 && price > 0) modal.querySelector('#eqBuyAmount').value = (qty*price).toFixed(2);
+  const fees  = parseFloat(modal.querySelector('#eqBuyFees').value)  || 0;
+  if (qty > 0 && price > 0) modal.querySelector('#eqBuyAmount').value = (qty*price + fees).toFixed(2);
 }
 
 function eqSellUpdatePreview() {
@@ -15982,6 +16000,7 @@ function eqSellUpdatePreview() {
   const lotId = modal.dataset.lotId;
   const qty   = parseFloat(modal.querySelector('#eqSellQty').value)   || 0;
   const price = parseFloat(modal.querySelector('#eqSellPrice').value) || 0;
+  const fees  = parseFloat(modal.querySelector('#eqSellFees').value)  || 0;
   const prev  = modal.querySelector('#eqSellPreview');
   if (!prev) return;
 
@@ -16000,13 +16019,13 @@ function eqSellUpdatePreview() {
   }
 
   const costBasis = qty * lot.price;
-  const proceeds  = qty * price;
+  const proceeds  = qty * price - fees;
   const gl        = proceeds - costBasis;
 
   prev.innerHTML = `
     <div class="grid grid-cols-3 gap-0 border border-slate-200 rounded-lg overflow-hidden mt-2">
       <div class="px-3 py-2 text-center border-r border-slate-200">
-        <div class="text-xs text-slate-500">Proceeds</div>
+        <div class="text-xs text-slate-500">${fees > 0 ? 'Proceeds after fees' : 'Proceeds'}</div>
         <div class="text-sm font-bold text-slate-800">${fmtCurrency(proceeds, 2)}</div>
       </div>
       <div class="px-3 py-2 text-center border-r border-slate-200">
@@ -16027,7 +16046,8 @@ function eqSaveBuy() {
   const date   = modal.querySelector('#eqBuyDate').value;
   const qty    = parseFloat(modal.querySelector('#eqBuyQty').value);
   const price  = parseFloat(modal.querySelector('#eqBuyPrice').value);
-  const amount = parseFloat(modal.querySelector('#eqBuyAmount').value) || qty*price;
+  const fees   = parseFloat(modal.querySelector('#eqBuyFees').value) || 0;
+  const amount = parseFloat(modal.querySelector('#eqBuyAmount').value) || (qty*price + fees);
   const notes  = modal.querySelector('#eqBuyNotes').value.trim() || null;
   const drId   = acctPickerGetValue('eqBuyDr');
   const crId   = acctPickerGetValue('eqBuyCr');
@@ -16038,6 +16058,7 @@ function eqSaveBuy() {
   if (!date)            return showErr('Date is required.');
   if (isNaN(qty)||qty<=0) return showErr('Quantity must be a positive number.');
   if (isNaN(price)||price<=0) return showErr('Price must be a positive number.');
+  if (fees < 0)         return showErr('Fees can\'t be negative.');
   if (!drId)            return showErr('DR account is required.');
   if (!crId)            return showErr('CR account is required.');
 
@@ -16055,9 +16076,11 @@ function eqSaveBuy() {
     );
     // Create lot
     db.run(
-      `INSERT INTO EquityLot (id,ticker,stockName,trxDate,period,qty,price,amount,drAccountId,crAccountId,notes,linkedTxId,createdAt)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [lotId, ticker, sName||ticker, trxDate, period, qty, price, amount, drId, crId, notes||null, txId, now]
+      `INSERT INTO EquityLot (id,ticker,stockName,trxDate,period,qty,price,amount,drAccountId,crAccountId,notes,linkedTxId,fees,createdAt)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      // price = cost per share including fees, so every cost-basis figure
+      // (sales, unrealized gain, Ask) includes them.
+      [lotId, ticker, sName||ticker, trxDate, period, qty, amount/qty, amount, drId, crId, notes||null, txId, fees||null, now]
     );
     syncAfterWrite();
     modal.style.display='none';
@@ -16113,6 +16136,7 @@ function eqSaveSell() {
   const qty    = parseFloat(modal.querySelector('#eqSellQty').value);
   const price  = parseFloat(modal.querySelector('#eqSellPrice').value);
   const notes  = modal.querySelector('#eqSellNotes').value.trim() || null;
+  const fees   = parseFloat(modal.querySelector('#eqSellFees').value) || 0;
   const drId   = acctPickerGetValue('eqSellDr');
   const crId   = acctPickerGetValue('eqSellCr');
   let   glId   = acctPickerGetValue('eqSellGl');
@@ -16124,6 +16148,7 @@ function eqSaveSell() {
   if (!date)              return showErr('Date is required.');
   if (isNaN(qty)||qty<=0) return showErr('Quantity must be positive.');
   if (isNaN(price)||price<=0) return showErr('Sale price must be positive.');
+  if (fees < 0)           return showErr('Fees can\'t be negative.');
   if (!drId)              return showErr('DR account is required.');
   if (!crId)              return showErr('CR account is required.');
   if (glId && (glId === drId || glId === crId)) return showErr('The gain/loss account must be different from the cash and investment accounts.');
@@ -16138,7 +16163,9 @@ function eqSaveSell() {
   if (qty > remaining + 0.000001) return showErr(`Only ${remaining.toFixed(4)} shares available in this lot.`);
 
   const costBasis = _eqCents(qty * lot.costPerShare);
-  const proceeds  = _eqCents(qty * price);
+  // Proceeds are net of fees: cash actually received.
+  const proceeds  = _eqCents(qty * price - fees);
+  if (proceeds < 0) return showErr('Fees are more than the sale amount.');
   const gainLoss  = _eqCents(proceeds - costBasis);
   const now       = new Date().toISOString();
   const period    = date.slice(0,4) + date.slice(5,7);
@@ -16154,9 +16181,9 @@ function eqSaveSell() {
     );
     const gainTxId = _eqPostGainLossTx({ ticker: lot.ticker, trxDate, period, gainLoss, cashId: drId, invId: crId, glId, notes, now }) || null;
     db.run(
-      `INSERT INTO EquityLotSale (id,lotId,trxDate,period,qty,price,proceeds,costBasis,gainLoss,drAccountId,crAccountId,notes,linkedTxId,gainTxId,createdAt)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [genId(), lotId, trxDate, period, qty, price, proceeds, costBasis, gainLoss, drId, crId, notes||null, txId, gainTxId, now]
+      `INSERT INTO EquityLotSale (id,lotId,trxDate,period,qty,price,proceeds,costBasis,gainLoss,drAccountId,crAccountId,notes,linkedTxId,gainTxId,fees,createdAt)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [genId(), lotId, trxDate, period, qty, price, proceeds, costBasis, gainLoss, drId, crId, notes||null, txId, gainTxId, fees||null, now]
     );
     db.run('COMMIT');
     syncAfterWrite();

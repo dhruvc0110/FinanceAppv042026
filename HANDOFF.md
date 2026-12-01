@@ -204,11 +204,12 @@ SectionLayout (section PK, items JSON, updatedAt)
 
 ```sql
 EquityLot (id PK, ticker, stockName, trxDate, period, qty, price, amount,
-           drAccountId, crAccountId, notes, linkedTxId, createdAt)
+           drAccountId, crAccountId, notes, linkedTxId, createdAt,
+           fees)       -- fees: buy commission (Dec 2026); price = (qty*price + fees)/qty
 EquityLotSale (id PK, lotId, trxDate, period, qty, price,
                proceeds, costBasis, gainLoss,
                drAccountId, crAccountId, notes, linkedTxId, createdAt,
-               gainTxId)   -- gainTxId: realized gain/loss entry (Dec 2026, ALTER in startApp)
+               gainTxId, fees)  -- gainTxId: realized gain/loss entry; fees: sale commission, proceeds are net of it (Dec 2026, ALTER in startApp)
 MarketPrice (ticker PK, price, isManual, updatedAt)
 ```
 
@@ -774,3 +775,4 @@ All decisions, rationale, and rejected alternatives are in `MEMORY.md` → "2026
 - **2026-11-30 (d)** — Transaction form: **Amount accepts formulas** (`evalAmountFormula`: numbers, + - * / and brackets, optional leading "=", "$" and commas ignored; hand-written parser, no eval). A "= $X" line shows under the box. **Live balance preview** under DR and CR (`_txFormPreviewUpdate` / `_txAcctBalance`): balance after save, P&L accounts for the transaction's period (PTD), balance-sheet accounts inception to date; posted rows only, the edited row's saved amount excluded, and no change shown while Pending Posting is ticked. The Future Transactions page now uses the shared `_txFormModalHtml` instead of its own copy.
 - **2026-11-30 (e)** — Amount boxes use the normal text keyboard (the phone decimal pad had no + * / keys, so formulas couldn't be typed there). Negative amounts are allowed on the transaction form, Repeatable templates and Play. The template, Play and Refund amount boxes take formulas too (Refund still has to be above zero).
 - **2026-12-01** — **Realized gains and losses reach the books.** A sale used to post one "Sell T" entry for the full proceeds (DR cash / CR investment), so the investment account drifted from cost and the P&L never saw the gain. `eqSaveSell` now posts "Sell T" for min(proceeds, cost basis) and a second entry for the difference: gain = DR cash / CR gain-loss account, loss = DR gain-loss account / CR investment, described `Realized gain - T` / `Realized loss - T`, id in `EquityLotSale.gainTxId`. The gain-loss account is picked on the Record Sale form (default key `sellGl` in Settings → Default accounts); if none is set, `_eqEnsureGainLossAcct()` creates INCOME account code `RGL` "Realized Gain/Loss on Investments" (role NULL, so it is on the P&L; a loss shows as negative income). Cost basis is still the lot the user picks (specific lot). Reverse sale deletes both entries. **Past sales are left as recorded** (Dhruv, 2026-12-01): sales with no `gainTxId` keep their single full-proceeds entry, so the investment account is still off by their gains and they're not on the P&L.
+- **2026-12-01 (b)** — **Brokerage fees on Buy / Vest and Record Sale.** Buy: new Fees box; Total Cost = qty × price + fees (still editable) is what posts, and the lot's `price` is stored as Total Cost / qty, so fees are in the cost basis everywhere (sales, unrealized gain, Ask). Sale: new Fees box; proceeds (`EquityLotSale.proceeds`, the cash entry) are qty × price − fees, so the realized gain is net of fees. `fees` saved on both tables for the record. No separate fee expense account (matches how brokers report adjusted basis and net proceeds).
