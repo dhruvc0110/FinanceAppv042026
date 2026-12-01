@@ -4963,11 +4963,11 @@ function _txFormPreviewUpdate() {
     const a = isNaN(amt) ? 0 : amt;
     const up = (side === 'dr') === b.drNatural;           // DR raises a debit-natural account
     const after = notCounted ? b.bal : b.bal + (up ? a : -a);
-    const scope = b.isPL ? periodLabel(period) + ' PTD' : 'Balance';
+    const scope = b.isPL ? 'PTD' : 'ITD';
     const colour = after < 0 ? 'text-red-600' : 'text-slate-700';
     el.style.display = '';
-    el.innerHTML = `<span class="text-slate-400">${scope} after save:</span> <strong class="${colour}">${fmtCurrency(after, 2)}</strong>`
-      + ` <span class="text-slate-400">(now ${fmtCurrency(b.bal, 2)}${notCounted ? ', not counted while Pending Posting' : ''})</span>`;
+    el.title = (b.isPL ? periodLabel(period) + ' period to date' : 'Inception to date') + ' after save. Now ' + fmtCurrency(b.bal, 2) + (notCounted ? '. Not counted while Pending Posting.' : '.');
+    el.innerHTML = `<span class="text-slate-400">Estimated</span> <strong class="${colour}">${fmtCurrency(after, 2)}</strong> <span class="text-slate-400">${scope}</span>`;
   });
 }
 
