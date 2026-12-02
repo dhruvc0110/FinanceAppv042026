@@ -2086,7 +2086,7 @@ function startApp() {
     }
   }
 
-  // Loans (Settings › Loans): split a loan payment into principal, interest
+  // Loans (Loans section of Transactions › Repeatable): split a loan payment into principal, interest
   // and escrow. Templates and future transactions carry loanSplit=1 to split
   // when they post. See the LOANS section.
   try {
@@ -2603,7 +2603,7 @@ function _txFormModalHtml(ic) {
     <div id="txFormModal" style="display:none"
       onclick="if(event.target===this)txHideForm()"
       class="fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-50 p-4">
-      <div class="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 space-y-4">
+      <div class="bg-white rounded-xl shadow-xl w-full max-w-lg p-6 space-y-4 max-h-[92vh] overflow-y-auto">
         <div class="flex items-center justify-between">
           <h2 id="txFormTitle" class="text-base font-semibold text-slate-900">New Transaction</h2>
           <button onclick="txHideForm()" class="text-slate-400 hover:text-slate-700 text-xl leading-none">&times;</button>
@@ -5527,57 +5527,41 @@ function loanPay(id) {
   _txFormPreviewUpdate();
 }
 
-// ── Settings › Loans tab ─────────────────────────────────────
-function loansTab() {
+// Rows for the Loans section of the Repeatable page: one per saved loan,
+// in the same columns as the templates. Play = record a payment (loanPay).
+function _loanRepRows() {
   let loans = [];
   try {
-    loans = query(`SELECT l.*, la.code AS lCode, la.name AS lName, ia.code AS iCode, ia.name AS iName,
-        ea.code AS eCode, ea.name AS eName, pa.code AS pCode, pa.name AS pName
+    loans = query(`SELECT l.*, la.code AS lCode, la.name AS lName, pa.code AS pCode, pa.name AS pName, ia.code AS iCode, ia.name AS iName
       FROM Loan l
-      LEFT JOIN Account pa ON l.paymentAccountId=pa.id
       LEFT JOIN Account la ON l.loanAccountId=la.id
+      LEFT JOIN Account pa ON l.paymentAccountId=pa.id
       LEFT JOIN Account ia ON l.interestAccountId=ia.id
-      LEFT JOIN Account ea ON l.escrowAccountId=ea.id
       ORDER BY l.name`);
   } catch (e) {}
-  const today = localYmd();
-  const rows = loans.map(l => {
+  return loans.map(l => {
     const active = l.status === 'ACTIVE';
     const bal = _loanBalanceBefore(l, '9999-12-31');
     const nextInt = _loanRound(Math.max(bal, 0) * (Number(l.annualRate) || 0) / 1200);
+    const rate = (Number(l.annualRate) || 0).toLocaleString(undefined, { maximumFractionDigits: 3 }) + '%';
     return `<tr class="border-t border-slate-100 hover:bg-slate-50 ${active ? '' : 'opacity-50'}">
-      <td class="px-3 py-2 text-sm font-medium text-slate-800">${escHtml(l.name)}${l.lender ? `<div class="text-xs font-normal text-slate-400">${escHtml(l.lender)}</div>` : ''}</td>
-      <td class="px-3 py-2 text-sm text-slate-600">${escHtml(l.lCode || '')} ${escHtml(l.lName || '—')}</td>
-      <td class="px-3 py-2 text-sm text-slate-600">${Number(l.monthlyPayment) > 0 ? fmtCurrency(+l.monthlyPayment, 2) : '—'}${l.paymentDay ? ' on day ' + _domDisplay(l.paymentDay) : ''}${l.pName ? `<div class="text-xs text-slate-400">from ${escHtml(l.pCode || '')} ${escHtml(l.pName)}</div>` : ''}</td>
-      <td class="px-3 py-2 text-sm text-slate-600">${escHtml(l.iCode || '')} ${escHtml(l.iName || '—')}</td>
-      <td class="px-3 py-2 text-sm text-right text-slate-700">${(Number(l.annualRate) || 0).toLocaleString(undefined, { maximumFractionDigits: 3 })}%</td>
-      <td class="px-3 py-2 text-sm text-slate-600">${l.escrowAccountId ? fmtCurrency(+l.escrowAmount || 0, 2) + ' to ' + escHtml(l.eName || '') : '—'}</td>
-      <td class="px-3 py-2 text-sm text-right text-slate-700">${fmtCurrency(bal, 2)}</td>
-      <td class="px-3 py-2 text-sm text-right text-slate-700">${fmtCurrency(nextInt, 2)}</td>
-      <td class="px-3 py-2 text-center"><span class="text-xs px-1.5 py-0.5 rounded font-medium ${active ? 'bg-green-100 text-green-700' : 'bg-slate-100 text-slate-500'}">${active ? 'ACTIVE' : 'CLOSED'}</span></td>
-      <td class="px-3 py-2 text-right whitespace-nowrap">
-        ${active ? `<button onclick="loanPay('${l.id}')" class="text-xs text-blue-600 hover:text-blue-800 mr-2" title="Record a payment">&#9654; Pay</button>` : ''}
-        <button onclick="loanShowModal('${l.id}')" class="text-xs text-slate-400 hover:text-slate-800 mr-2">Edit</button>
+      <td data-label="Name" class="px-3 py-2 text-sm font-medium text-slate-800">${escHtml(l.name)}
+        <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700 whitespace-nowrap">Loan</span>
+        ${l.lender ? `<div class="text-xs font-normal text-slate-400">${escHtml(l.lender)}</div>` : ''}</td>
+      <td data-label="Description" class="px-3 py-2 text-sm text-slate-600">${escHtml(l.name)} payment
+        <div class="text-xs text-slate-400">${rate} &middot; balance ${fmtCurrency(bal, 2)} &middot; next interest ${fmtCurrency(nextInt, 2)} to ${escHtml(l.iCode || '')} ${escHtml(l.iName || '')}${l.escrowAccountId ? ' &middot; escrow ' + fmtCurrency(+l.escrowAmount || 0, 2) : ''}</div></td>
+      <td data-label="Amount" class="px-3 py-2 text-sm text-slate-800 text-right font-medium">${Number(l.monthlyPayment) > 0 ? fmtCurrency(+l.monthlyPayment, 2) : '—'}</td>
+      <td data-label="DR Account" class="px-3 py-2 text-xs text-slate-500">${escHtml(l.lCode || '')} ${escHtml(l.lName || '')}</td>
+      <td data-label="CR Account" class="px-3 py-2 text-xs text-slate-500">${escHtml(l.pCode || '')} ${escHtml(l.pName || '—')}</td>
+      <td data-label="Day" class="px-3 py-2 text-sm text-slate-500 text-center">${_domDisplay(l.paymentDay)}</td>
+      <td data-label="Status" class="px-3 py-2 text-center"><span class="text-xs px-1.5 py-0.5 rounded font-medium ${active ? 'bg-green-100 text-green-700' : 'bg-slate-100 text-slate-500'}">${active ? 'ACTIVE' : 'CLOSED'}</span></td>
+      <td data-label="Actions" class="px-3 py-2 text-right whitespace-nowrap">
+        ${active ? `<button onclick="loanPay('${l.id}')" class="text-xs bg-blue-600 text-white rounded px-2 py-0.5 hover:bg-blue-700 mr-1 font-medium" title="Record a payment, split into principal and interest">&#9654; Play</button>` : ''}
+        <button onclick="loanShowModal('${l.id}')" class="text-xs text-slate-400 hover:text-slate-800 mr-1">Edit</button>
         <button onclick="loanDelete('${l.id}')" class="text-xs text-red-400 hover:text-red-600">Del</button>
       </td>
     </tr>`;
-  }).join('');
-  const th = (t, r) => `<th class="px-3 py-2.5 text-${r ? 'right' : 'left'} text-xs font-semibold text-slate-500 uppercase tracking-wide">${t}</th>`;
-  return `<div class="space-y-4">
-    <div class="flex items-start justify-between gap-3">
-      <p class="text-sm text-slate-500">Set up a car loan or mortgage once, with its accounts and payment details. Use Pay to record a payment, or pick the loan account as DR on any transaction: the form fills in the loan's defaults and splits the payment: principal reduces the loan, interest goes to the interest expense account, and escrow (if any) to its own account. Interest is estimated as balance &times; rate &divide; 12 and can be changed to match the statement.</p>
-      <button onclick="loanShowModal('')" class="flex-shrink-0 bg-slate-900 text-white px-3 py-1.5 rounded text-sm font-medium hover:bg-slate-700">+ Add Loan</button>
-    </div>
-    <div class="rounded-lg border border-slate-200 overflow-x-auto">
-      <table class="w-full min-w-[1050px]">
-        <thead class="bg-slate-50 border-b border-slate-200"><tr>
-          ${th('Loan')}${th('Loan account')}${th('Payment')}${th('Interest account')}${th('Rate', 1)}${th('Escrow')}${th('Balance', 1)}${th('Next interest', 1)}
-          <th class="px-3 py-2.5 text-center text-xs font-semibold text-slate-500 uppercase tracking-wide">Status</th><th></th>
-        </tr></thead>
-        <tbody>${loans.length ? rows : '<tr><td colspan="10" class="px-3 py-6 text-center text-sm text-slate-400">No loans set up yet</td></tr>'}</tbody>
-      </table>
-    </div>
-  </div>`;
+  });
 }
 
 function loanShowModal(id) {
@@ -5713,14 +5697,18 @@ function loanSave() {
       [lender, payId, pmt, pDay, lNotes, lid]);
     syncAfterWrite();
     document.getElementById('loanModal')?.remove();
-    settingsTab = 'loans';
-    _renderSettingsPage();
+    _loanRefresh();
   } catch (e) { showErr('Error: ' + e.message); }
 }
 
+// Loans live in the Loans section of Transactions › Repeatable.
+function _loanRefresh() {
+  if (currentPage === 'transactions' && _txComboTab === 'repeatable') renderRepeatableInner(document.getElementById('txComboContent'));
+  else if (currentPage === 'settings') _renderSettingsPage();
+}
 function loanDelete(id) {
   if (!confirm('Delete this loan setup? Transactions already posted are not changed. Templates and future transactions for it will post whole.')) return;
-  try { db.run('DELETE FROM Loan WHERE id=?', [id]); syncAfterWrite(); _renderSettingsPage(); }
+  try { db.run('DELETE FROM Loan WHERE id=?', [id]); syncAfterWrite(); _loanRefresh(); }
   catch (e) { alert('Error: ' + e.message); }
 }
 
@@ -8083,7 +8071,6 @@ function _renderSettingsPage(container) {
     { id:'configuration',   label:'Configuration',   tabs:[
       { id:'coa',           label:'Chart of Accounts' },
       { id:'creditcards',   label:'Credit Cards' },
-      { id:'loans',         label:'Loans' },
       { id:'bankaccounts',  label:'Bank Accounts' },
       { id:'repeatable',    label:'Repeatable' },
       { id:'periods',       label:'Periods' },
@@ -8994,7 +8981,6 @@ function _renderSettingsPage(container) {
   if      (settingsTab==='coa')           tabContent = coaTab();
   else if (settingsTab==='repeatable')    tabContent = repeatableTab();
   else if (settingsTab==='creditcards')   tabContent = creditCardsTab();
-  else if (settingsTab==='loans')         tabContent = loansTab();
   else if (settingsTab==='backup')        tabContent = backupTab();
   else if (settingsTab==='periods')       tabContent = periodsTab();
   else if (settingsTab==='notes')         tabContent = notesTab();
@@ -13443,9 +13429,11 @@ function renderRepeatableInner(container) {
     <th class="px-3 py-2.5"></th>
   </tr></thead>`;
 
-  const sections = TYPE_ORDER.filter(t => grouped[t] && grouped[t].length > 0).map(type => {
+  const loanRows = _loanRepRows();
+  const sections = TYPE_ORDER.filter(t => (grouped[t] && grouped[t].length > 0) || t === 'Loans').map(type => {
     const style = TYPE_STYLE[type] || TYPE_STYLE.Undefined;
-    const rows = grouped[type].map(r => {
+    const isLoans = type === 'Loans';
+    const rows = (isLoans ? loanRows.join('') : '') + grouped[type].map(r => {
       const isActive = r.status === 'ACTIVE';
       return `<tr class="border-t border-slate-100 hover:bg-slate-50 ${isActive ? '' : 'opacity-50'}">
         <td data-label="Name" class="px-3 py-2 text-sm font-medium text-slate-800">${escHtml(r.name)}</td>
@@ -13468,18 +13456,25 @@ function renderRepeatableInner(container) {
         </td>
       </tr>`;
     }).join('');
+    const count = grouped[type].length;
+    const label = isLoans
+      ? `${loanRows.length} loan${loanRows.length !== 1 ? 's' : ''}${count ? ` &middot; ${count} template${count !== 1 ? 's' : ''}` : ''}`
+      : `${count} template${count !== 1 ? 's' : ''}`;
     return `<div>
       <div class="flex items-center gap-2 px-1 py-2 border-b border-slate-100">
         <span class="text-xs font-semibold uppercase tracking-wider px-2 py-0.5 rounded border ${style}">${type}</span>
-        <span class="text-xs text-slate-400">${grouped[type].length} template${grouped[type].length !== 1 ? 's' : ''}</span>
+        <span class="text-xs text-slate-400">${label}</span>
+        ${isLoans ? `<button onclick="loanShowModal('')" class="ml-auto text-xs border border-blue-300 text-blue-700 bg-white rounded px-2 py-0.5 hover:bg-blue-50 font-medium">+ New Loan</button>` : ''}
       </div>
+      ${isLoans ? `<p class="text-xs text-slate-500 px-1 pt-1">Each loan's Play records a payment split into principal and interest (and escrow if set up), using the loan's accounts. Interest is estimated as balance &times; rate &divide; 12; type the statement's figure over it.</p>` : ''}
       <div class="rounded-lg border border-slate-200 overflow-x-auto mt-1">
-        <table class="w-full md:min-w-[760px] table-mobile-cards">${thead}<tbody>${rows}</tbody></table>
+        ${rows ? `<table class="w-full md:min-w-[760px] table-mobile-cards">${thead}<tbody>${rows}</tbody></table>`
+          : `<div class="p-4 text-center text-sm text-slate-400">No loans yet. Click <strong>+ New Loan</strong> to set one up.</div>`}
       </div>
     </div>`;
   }).join('');
 
-  const emptyMsg = !reps.length
+  const emptyMsg = false
     ? `<div class="bg-white border border-slate-200 rounded-lg p-10 text-center text-slate-400 text-sm">
         No templates yet. Click <strong>+ New Template</strong> to add one.
       </div>` : '';

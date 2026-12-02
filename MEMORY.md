@@ -12,6 +12,8 @@ Read at the start of every session. Append, don't rewrite. Each entry: what / wh
 - **Escrow:** included as an optional third leg because a mortgage payment usually carries tax and insurance; without it the principal would be overstated.
 - **Rejected:** a full amortization schedule (lenders' daily-interest maths varies; estimate + edit to the statement is simpler); using `linkedTxId` to tie the legs (it is the Refund parent pointer); splitting every row with a loan DR automatically (extra principal payments must post whole, so it's an explicit tick/flag).
 - **Dhruv's choice:** he first tapped "type the interest each time", then a minute later asked to stick with the loan setup and make it a screen where he adds the loan's details and default accounts. So: loan setup stays, and it also stores lender, pay-from account, monthly payment, payment day and notes, which pre-fill the payment form (Pay button on the Loans screen, or picking the loan account as DR). Interest stays editable on the form.
+- **Where loans live (Dhruv, 2026-12-02):** in the Loans section of Transactions › Repeatable, one row per loan with Play / Edit / Del and a "+ New Loan" button, not in Settings › Configuration.
+- **Interest estimate vs Mazda statements (2026-12-02):** balances matched the app to the cent, but Mazda's interest (Oct $25.42, Nov $24.30 at 2.9%, payments received Sep 28 / Oct 25 / Nov 25) fits neither monthly nor daily simple interest. Decided with Dhruv: keep balance × rate ÷ 12 as a guide and type the statement's interest. Don't re-try a daily method without new statement data.
 
 ---
 
