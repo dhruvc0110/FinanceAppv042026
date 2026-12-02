@@ -15912,8 +15912,12 @@ async function eqRefreshPrices() {
   // Relay: one request for all tickers. Otherwise the old per-ticker attempts.
   let got = {};
   if (_eqRelayUrl()) {
-    try { got = await _eqRelayFetch(tickers.map(t => String(t).trim().toUpperCase())); }
-    catch(e) { why = e.message; }
+    // Batches of 40 — the relay caps one request at 60 tickers.
+    const all = tickers.map(t => String(t).trim().toUpperCase());
+    for (let i = 0; i < all.length; i += 40) {
+      try { Object.assign(got, await _eqRelayFetch(all.slice(i, i + 40))); }
+      catch(e) { why = e.message; }
+    }
   } else {
     why = 'no price relay set up (Settings › Backup & Sync)';
     for (const ticker of tickers) {

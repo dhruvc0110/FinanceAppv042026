@@ -40,7 +40,7 @@
  */
 
 var TOKEN = '';                    // optional shared secret; '' = no check
-var MAX_TICKERS = 60;
+var MAX_TICKERS = 60;               // FinApp sends 40 per request
 var HELPER_NAME = 'FinApp price relay helper';
 
 function doGet(e) {
