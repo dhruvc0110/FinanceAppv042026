@@ -5317,10 +5317,18 @@ function _loanAddDays(ymd, n) {
 }
 // Interest estimate for a payment on ymd, using the terms in effect:
 //   monthly: balance before ymd × rate ÷ 12 (rate on the payment date)
-//   daily:   Σ over each day from the last payment to ymd of
+//   daily:   Σ over each day from the last payment (at most one month
+//            back) to ymd of
 //            that day's balance × that day's rate ÷ 365 (or 360)
 //            (a tranche drawn mid-period only accrues from its own date;
 //            a rate change mid-period applies from its effective day)
+// Same day one month earlier (Dec 20 -> Nov 20; Mar 31 -> Feb 28/29).
+function _loanMonthBefore(ymd) {
+  let y = +ymd.slice(0,4), m = +ymd.slice(5,7) - 1, d = +ymd.slice(8,10);
+  if (m < 1) { m = 12; y--; }
+  const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return `${y}-${String(m).padStart(2,'0')}-${String(Math.min(d, last)).padStart(2,'0')}`;
+}
 function _loanInterestEst(loan, ymd) {
   const rates = _loanRates(loan);
   const pay = _loanTermsOn(rates, ymd);
@@ -5328,7 +5336,11 @@ function _loanInterestEst(loan, ymd) {
   if (pay.method === 'monthly') {
     return { method: 'monthly', balance, rate: pay.rate, interest: _loanRound(Math.max(balance, 0) * pay.rate / 1200) };
   }
-  const from = _loanLastPaidBefore(loan, ymd);
+  // A payment only covers the current month: count from the last payment,
+  // but never from earlier than the same day one month before.
+  let from = _loanLastPaidBefore(loan, ymd);
+  const monthAgo = _loanMonthBefore(ymd);
+  if (from && from < monthAgo) from = monthAgo;
   if (!from) return { method: pay.method, balance, rate: pay.rate, interest: 0, days: 0, from: '' };
   const chg = {};
   query(`SELECT substr(trxDate,1,10) AS d,
