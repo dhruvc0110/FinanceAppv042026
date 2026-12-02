@@ -26,6 +26,7 @@ so you don't have to hunt through the history to find them.
 | `snapshot/2026-12-02` | Live version from 1 Dec 2026 evening (loan payments split, Loans setup screen). Last version before future-dated loan payments split on the form, Play on any loan template opened the split form, and the form listed the entries it will post. |
 | `snapshot/2026-12-02b` | Live version from 1 Dec 2026 night (loan split shown for future-dated payments). Last version before loans moved from Settings › Loans to the Loans section of Transactions › Repeatable. |
 | `snapshot/2026-12-02c` | Live version from 1 Dec 2026 late night (loans on the Repeatable page, daily 365/360 and interest-only interest). Last version before daily interest was limited to the current month. |
+| `snapshot/2026-12-02d` | Live version from 1 Dec 2026 late night (daily loan interest limited to the current month). Last version before stock prices came through the Apps Script price relay. |
 
 Before each new change goes live, a new snapshot of the current live version
 is made first and added to this table.
