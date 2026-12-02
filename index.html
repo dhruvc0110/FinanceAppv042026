@@ -8408,6 +8408,7 @@ function _renderSettingsPage(container) {
     const bgtCount = queryVal(`SELECT COUNT(*) FROM BudgetPlan`) || 0;
     const hasKey   = _itHasApiKey();
     const keyHint  = hasKey ? '••••••••' + _itGetApiKey().slice(-4) : '';
+    const relayUrl = _eqRelayUrl();
     return `<div class="space-y-6 max-w-xl">
       <div>
         <h3 class="text-sm font-semibold text-slate-700 mb-1">Anthropic API Key</h3>
@@ -8436,6 +8437,25 @@ function _renderSettingsPage(container) {
           <div class="pt-1 border-t border-slate-200">
             <button onclick="settingsClearApiKey()" class="text-xs text-red-400 hover:text-red-600">Remove API key</button>
           </div>` : ''}
+        </div>
+      </div>
+      <div>
+        <h3 class="text-sm font-semibold text-slate-700 mb-1">Stock Price Relay</h3>
+        <p class="text-xs text-slate-500 mb-3">Used by the &#x21BB; Prices buttons on US Equity and by Ask. It's a small Google Apps Script web app in your own Google account: copy <strong>PriceRelay.gs</strong> from the FinApp repo into script.google.com and follow the steps at the top of that file, then paste the web app URL (ends in <code>/exec</code>) here.</p>
+        <div class="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3">
+          ${relayUrl ? `<p class="text-sm text-slate-700 font-medium">&#x2713; Relay configured</p>`
+                     : `<p class="text-sm text-slate-600">No relay set. Price refresh won't work without one.</p>`}
+          <input id="settingsRelayUrlInput" type="url" placeholder="https://script.google.com/macros/s/…/exec"
+            class="w-full border border-slate-300 rounded px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-slate-400 bg-white"
+            value="${escHtml(relayUrl)}">
+          <div class="flex gap-2">
+            <input id="settingsRelayTokenInput" type="password" placeholder="Token (only if you set TOKEN in the script)"
+              class="flex-1 min-w-0 border border-slate-300 rounded px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-slate-400 bg-white"
+              value="${escHtml(_eqRelayToken())}">
+            <button onclick="settingsSaveRelay()" class="flex-shrink-0 bg-slate-900 text-white px-3 py-1.5 rounded text-sm font-medium hover:bg-slate-700">Save &amp; test</button>
+          </div>
+          <p id="settingsRelayMsg" class="text-xs hidden"></p>
+          ${relayUrl ? `<div class="pt-1 border-t border-slate-200"><button onclick="settingsClearRelay()" class="text-xs text-red-400 hover:text-red-600">Remove relay</button></div>` : ''}
         </div>
       </div>
       <div>
@@ -12170,6 +12190,41 @@ function settingsClearApiKey() {
   _renderSettingsPage();
 }
 
+// ── Settings page: stock price relay ─────────────────────
+async function settingsSaveRelay() {
+  const url   = (document.getElementById('settingsRelayUrlInput')?.value || '').trim();
+  const token = (document.getElementById('settingsRelayTokenInput')?.value || '').trim();
+  const msg   = document.getElementById('settingsRelayMsg');
+  const show  = (text, ok) => { if (msg) { msg.textContent = text; msg.className = 'text-xs ' + (ok ? 'text-emerald-600' : 'text-red-500'); } };
+  if (!/^https:\/\/script\.google(usercontent)?\.com\/.+/.test(url)) {
+    show('Paste the Apps Script web app URL (starts with https://script.google.com/ and ends in /exec).', false);
+    return;
+  }
+  show('Testing… (the first call can take ~10 seconds)', true);
+  let m;
+  try { m = await _eqRelayFetch(['AAPL'], url, token); }
+  catch(e) { show(e.message + '. Not saved.', false); return; }
+  try {
+    _eqSetSetting('priceRelayUrl', url);
+    _eqSetSetting('priceRelayToken', token);
+    syncAfterWrite();
+  } catch(e) { show('Could not save: ' + e.message, false); return; }
+  settingsTab = 'backup';
+  _renderSettingsPage();
+  const m2 = document.getElementById('settingsRelayMsg');
+  if (m2) {
+    m2.className = 'text-xs text-emerald-600';
+    m2.textContent = m.AAPL > 0 ? `Saved. Test quote: AAPL $${m.AAPL.toFixed(2)}` : 'Saved, but the test quote came back empty. Try ↻ Prices on US Equity.';
+  }
+}
+function settingsClearRelay() {
+  if (!confirm('Remove the price relay? Price refresh will stop working.')) return;
+  try { _eqSetSetting('priceRelayUrl', ''); _eqSetSetting('priceRelayToken', ''); syncAfterWrite(); }
+  catch(e) { showErr('Error: ' + e.message); }
+  settingsTab = 'backup';
+  _renderSettingsPage();
+}
+
 // ── API Key Management ───────────────────────────────────
 
 // ── Claude Vision Inference ──────────────────────────────
@@ -15491,7 +15546,7 @@ query(`SELECT ticker FROM MarketPrice WHERE isManual=1`)
             <div class="text-xs ${totalUnreal>=0?'text-green-600':'text-red-600'} mt-0.5">${totalUnreal>=0?'+':''}${fmtCurrency(totalUnreal,2)} unrealized</div>
           </div>`:''}
           ${window._eqReviewMode ? '' : `<button onclick="eqOpenBuyModal('')" class="bg-slate-900 text-white px-3 py-1.5 rounded text-sm font-medium hover:bg-slate-700">+ Buy / Vest</button>`}
-          <button onclick="eqRefreshPrices()" id="eqRefreshBtn" class="border border-slate-300 text-slate-700 px-3 py-1.5 rounded text-sm font-medium hover:bg-slate-50 flex items-center gap-1.5" title="Fetch latest prices from Yahoo Finance for all open positions">&#x21BB; Prices</button>
+          <button onclick="eqRefreshPrices()" id="eqRefreshBtn" class="border border-slate-300 text-slate-700 px-3 py-1.5 rounded text-sm font-medium hover:bg-slate-50 flex items-center gap-1.5" title="Fetch latest prices for all open positions (via your price relay, Settings › Backup &amp; Sync)">&#x21BB; Prices</button>
         </div>
       </div>
 
@@ -15744,14 +15799,74 @@ function eqConfirmSplit() {
 
 // Unwind a sale — deletes the EquityLotSale record, restoring the lot's remaining qty
 // ── Price refresh ─────────────────────────────────────────
-// Fetches current price for a single ticker.
-// Attempt 1: direct Yahoo Finance v8 (sometimes passes CORS)
-// Attempt 2: allorigins.win CORS proxy → Yahoo Finance v8
+// Prices come from your own Google Apps Script web app ("price relay",
+// PriceRelay.gs in the repo; URL + optional token in Settings › Backup & Sync).
+// Browsers block direct calls to Yahoo Finance (no CORS) and the free
+// public relays (allorigins.win etc.) stopped working in Dec 2026; the
+// relay fetches Yahoo server-side, with GOOGLEFINANCE() as its fallback.
+// With no relay set, the old Yahoo direct / allorigins attempts still run.
+function _eqSetting(key) {
+  try { return queryVal('SELECT value FROM AppSettings WHERE key=?', [key]) || ''; }
+  catch(e) { return ''; }
+}
+function _eqSetSetting(key, val) {
+  db.run(
+    `INSERT INTO AppSettings (key,value,updatedAt) VALUES (?,?,?)
+     ON CONFLICT(key) DO UPDATE SET value=excluded.value, updatedAt=excluded.updatedAt`,
+    [key, (val || '').trim(), new Date().toISOString()]
+  );
+}
+function _eqRelayUrl()   { return _eqSetting('priceRelayUrl'); }
+function _eqRelayToken() { return _eqSetting('priceRelayToken'); }
+
+// Last failure reason, shown on the Prices button / per-row tooltip.
+let _eqPriceLastErr = '';
+
+// One call to the relay for many tickers → { TICKER: price }. Throws with a
+// readable message when the relay can't be used at all.
+async function _eqRelayFetch(tickers, url, token) {
+  url = url || _eqRelayUrl();
+  token = token === undefined ? _eqRelayToken() : token;
+  if (!url) throw new Error('no price relay set up');
+  const qs = 'tickers=' + encodeURIComponent(tickers.join(',')) + (token ? '&token=' + encodeURIComponent(token) : '');
+  let r;
+  try {
+    r = await fetch(url + (url.includes('?') ? '&' : '?') + qs, { signal: AbortSignal.timeout(30000) });
+  } catch(e) {
+    throw new Error(e.name === 'TimeoutError' ? 'price relay timed out' : 'price relay unreachable (check the URL and that access is "Anyone")');
+  }
+  if (!r.ok) throw new Error('price relay error ' + r.status);
+  let d;
+  try { d = await r.json(); }
+  catch(_) { throw new Error('price relay did not return JSON (is the URL the /exec web app URL?)'); }
+  if (!d || !d.ok) throw new Error(d && d.error === 'bad token' ? 'price relay token does not match' : 'price relay: ' + ((d && d.error) || 'bad reply'));
+  const out = {};
+  for (const [t, v] of Object.entries(d.prices || {})) {
+    const price = +(v && v.price);
+    if (price > 0) out[t.toUpperCase()] = price;
+  }
+  return out;
+}
+
+// Fetches current price for a single ticker (per-row ↻, Ask live_price).
 async function _eqFetchTickerPrice(ticker) {
-  const t = encodeURIComponent(ticker);
+  const T = String(ticker || '').trim().toUpperCase();
+  _eqPriceLastErr = '';
+
+  if (_eqRelayUrl()) {
+    try {
+      const m = await _eqRelayFetch([T]);
+      if (m[T] > 0) return m[T];
+      _eqPriceLastErr = 'ticker not found';
+    } catch(e) { _eqPriceLastErr = e.message; }
+    return null;
+  }
+  _eqPriceLastErr = 'no price relay set up';
+
+  const t = encodeURIComponent(T);
   const yUrl = `https://query2.finance.yahoo.com/v8/finance/chart/${t}?interval=1d&range=1d`;
 
-  // Direct attempt
+  // Direct attempt (normally blocked by the browser)
   try {
     const r = await fetch(yUrl, { signal: AbortSignal.timeout(4000) });
     if (r.ok) {
@@ -15761,7 +15876,7 @@ async function _eqFetchTickerPrice(ticker) {
     }
   } catch(_) {}
 
-  // Proxy attempt
+  // Public proxy attempt (unreliable)
   try {
     const r = await fetch(
       `https://api.allorigins.win/get?url=${encodeURIComponent(yUrl)}`,
@@ -15792,11 +15907,24 @@ async function eqRefreshPrices() {
   )];
 
   const now = new Date().toISOString();
-  let updated = 0, failed = [];
+  let updated = 0, failed = [], why = '';
+
+  // Relay: one request for all tickers. Otherwise the old per-ticker attempts.
+  let got = {};
+  if (_eqRelayUrl()) {
+    try { got = await _eqRelayFetch(tickers.map(t => String(t).trim().toUpperCase())); }
+    catch(e) { why = e.message; }
+  } else {
+    why = 'no price relay set up (Settings › Backup & Sync)';
+    for (const ticker of tickers) {
+      const p = await _eqFetchTickerPrice(ticker);
+      if (p > 0) got[String(ticker).trim().toUpperCase()] = p;
+    }
+  }
 
   for (const ticker of tickers) {
-    const price = await _eqFetchTickerPrice(ticker);
-    if (price !== null && price > 0) {
+    const price = got[String(ticker).trim().toUpperCase()];
+    if (price > 0) {
       try {
         const exists = queryVal('SELECT COUNT(*) FROM MarketPrice WHERE ticker=?', [ticker]);
         if (exists) {
@@ -15816,10 +15944,10 @@ async function eqRefreshPrices() {
   if (btn) {
     btn.disabled = false;
     const msg = failed.length
-      ? `&#x21BB; Prices &mdash; ${updated} updated, ${failed.length} failed (${failed.join(', ')})`
+      ? `&#x21BB; Prices &mdash; ${updated} updated, ${failed.length} failed (${failed.map(escHtml).join(', ')})${why ? ' &mdash; ' + escHtml(why) : ''}`
       : `&#x21BB; Prices &mdash; ${updated} updated`;
     btn.innerHTML = msg;
-    setTimeout(() => { if (btn) btn.innerHTML = '&#x21BB; Prices'; }, 4000);
+    setTimeout(() => { if (btn) btn.innerHTML = '&#x21BB; Prices'; }, failed.length ? 9000 : 4000);
   }
 
   if (updated > 0) _renderEquityPage();
@@ -15841,7 +15969,7 @@ async function eqFetchOneTicker(ticker) {
     } catch(e) { console.error('Price save:', e.message); }
     _renderEquityPage();
   } else {
-    if (btn) { btn.innerHTML = '&#x21BB;'; btn.disabled = false; btn.title = 'Fetch failed — try again'; btn.classList.add('text-red-400'); }
+    if (btn) { btn.innerHTML = '&#x21BB;'; btn.disabled = false; btn.title = 'Fetch failed' + (_eqPriceLastErr ? ' (' + _eqPriceLastErr + ')' : '') + ' — try again'; btn.classList.add('text-red-400'); }
   }
 }
 // ════════════════════════════════════════════════════════════
