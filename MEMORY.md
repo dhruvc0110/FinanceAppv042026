@@ -4,6 +4,17 @@ Read at the start of every session. Append, don't rewrite. Each entry: what / wh
 
 ---
 
+## 2026-12-01 — Loan payments split into principal and interest (Claude project thread)
+
+### Decided: Each loan is set up once (Settings › Loans) and the app estimates the split; the user can edit it.
+- **What:** Loan = liability account + interest expense account + annual rate (+ optional escrow account and fixed escrow per payment). A payment whose DR is the loan account posts as separate rows: principal (DR loan / CR cash), interest (DR interest expense / CR cash), escrow (DR escrow / CR cash), linked with TransactionLink. Interest estimate = balance before the payment date × rate ÷ 12. See HANDOFF.md 2026-12-01 (c).
+- **Why:** Dhruv asked for loan payments (car loan, mortgage) to post as two legs, principal against the liability and interest as an expense. Payments repeat monthly, so a stored rate lets Repeatable templates and Future Transactions split themselves when they post.
+- **Escrow:** included as an optional third leg because a mortgage payment usually carries tax and insurance; without it the principal would be overstated.
+- **Rejected:** a full amortization schedule (lenders' daily-interest maths varies; estimate + edit to the statement is simpler); using `linkedTxId` to tie the legs (it is the Refund parent pointer); splitting every row with a loan DR automatically (extra principal payments must post whole, so it's an explicit tick/flag).
+- **Dhruv's choice:** he first tapped "type the interest each time", then a minute later asked to stick with the loan setup and make it a screen where he adds the loan's details and default accounts. So: loan setup stays, and it also stores lender, pay-from account, monthly payment, payment day and notes, which pre-fill the payment form (Pay button on the Loans screen, or picking the loan account as DR). Interest stays editable on the form.
+
+---
+
 ## 2026-12-01 — Realized gains and losses on equity sales (Claude project thread)
 
 ### Decided: A sale credits the investment account at cost basis and posts the gain or loss to an income account.
