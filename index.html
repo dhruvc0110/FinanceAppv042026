@@ -2098,6 +2098,11 @@ function startApp() {
       status TEXT NOT NULL DEFAULT 'ACTIVE',
       createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)`);
   } catch(e) { console.warn('Loan init:', e.message); }
+  try {
+    db.run(`CREATE TABLE IF NOT EXISTS LoanRate (
+      id TEXT PRIMARY KEY, loanId TEXT NOT NULL, effectiveDate TEXT NOT NULL,
+      annualRate REAL NOT NULL, interestMethod TEXT NOT NULL, createdAt TEXT NOT NULL)`);
+  } catch(e) { console.warn('LoanRate init:', e.message); }
   // Loan details + defaults for the payment form (pay-from account, amount, day).
   for (const col of ['paymentAccountId TEXT', 'monthlyPayment REAL', 'paymentDay INTEGER', 'lender TEXT', 'notes TEXT',
                      "interestMethod TEXT DEFAULT 'monthly'", 'interestOnly INTEGER NOT NULL DEFAULT 0']) {
@@ -5285,42 +5290,72 @@ function _loanLastPaidBefore(loan, ymd) {
   return queryVal(`SELECT MIN(substr(trxDate,1,10)) FROM "Transaction" WHERE crAccountId=? AND substr(trxDate,1,10) < ?`,
     [loan.loanAccountId, ymd]) || '';
 }
-// Interest estimate for a payment on ymd.
-//   monthly: balance before ymd × rate ÷ 12
-//   daily:   Σ balance each day × rate ÷ 365, from the last payment to ymd
-//            (a tranche drawn mid-period only accrues from its own date)
+// Interest basis: 'monthly' (rate ÷ 12), 'daily' (rate ÷ 365 per day) or
+// 'daily360' (rate ÷ 360 per day).
+const _LOAN_METHODS = {
+  monthly:  { label: 'Monthly (balance × rate ÷ 12)', short: '' },
+  daily:    { label: 'Daily on 365 days', short: 'daily/365', basis: 365 },
+  daily360: { label: 'Daily on 360 days', short: 'daily/360', basis: 360 },
+};
+// Rate and basis history (LoanRate rows). A change only applies from its
+// effective date, so estimates for earlier dates keep the old terms. A loan
+// with no history uses its current rate and basis for every date.
+function _loanRates(loan) {
+  let rows = [];
+  try { rows = query('SELECT effectiveDate, annualRate, interestMethod FROM LoanRate WHERE loanId=? ORDER BY effectiveDate', [loan.id]); } catch (e) {}
+  if (!rows.length) rows = [{ effectiveDate: '0000-01-01', annualRate: loan.annualRate, interestMethod: loan.interestMethod || 'monthly' }];
+  return rows;
+}
+function _loanTermsOn(rates, ymd) {
+  let t = rates[0];
+  for (const r of rates) { if (r.effectiveDate <= ymd) t = r; else break; }
+  return { rate: Number(t.annualRate) || 0, method: _LOAN_METHODS[t.interestMethod] ? t.interestMethod : 'monthly' };
+}
+function _loanAddDays(ymd, n) {
+  const d = new Date(Date.UTC(+ymd.slice(0,4), +ymd.slice(5,7) - 1, +ymd.slice(8,10) + n));
+  return d.toISOString().slice(0, 10);
+}
+// Interest estimate for a payment on ymd, using the terms in effect:
+//   monthly: balance before ymd × rate ÷ 12 (rate on the payment date)
+//   daily:   Σ over each day from the last payment to ymd of
+//            that day's balance × that day's rate ÷ 365 (or 360)
+//            (a tranche drawn mid-period only accrues from its own date;
+//            a rate change mid-period applies from its effective day)
 function _loanInterestEst(loan, ymd) {
-  const rate = Number(loan.annualRate) || 0;
+  const rates = _loanRates(loan);
+  const pay = _loanTermsOn(rates, ymd);
   const balance = _loanBalanceBefore(loan, ymd);
-  if (loan.interestMethod !== 'daily') {
-    return { method: 'monthly', balance, rate, interest: _loanRound(Math.max(balance, 0) * rate / 1200) };
+  if (pay.method === 'monthly') {
+    return { method: 'monthly', balance, rate: pay.rate, interest: _loanRound(Math.max(balance, 0) * pay.rate / 1200) };
   }
   const from = _loanLastPaidBefore(loan, ymd);
-  if (!from) return { method: 'daily', balance, rate, interest: 0, days: 0, from: '' };
-  // balance at the end of the last payment day, then step through later rows
-  let bal = _loanBalanceBefore(loan, from) + 0;
-  const rows = query(`SELECT substr(trxDate,1,10) AS d,
-      SUM(CASE WHEN crAccountId=? THEN amount ELSE 0 END) - SUM(CASE WHEN drAccountId=? THEN amount ELSE 0 END) AS chg
+  if (!from) return { method: pay.method, balance, rate: pay.rate, interest: 0, days: 0, from: '' };
+  const chg = {};
+  query(`SELECT substr(trxDate,1,10) AS d,
+      SUM(CASE WHEN crAccountId=? THEN amount ELSE 0 END) - SUM(CASE WHEN drAccountId=? THEN amount ELSE 0 END) AS c
     FROM "Transaction" WHERE (drAccountId=? OR crAccountId=?) AND substr(trxDate,1,10) >= ? AND substr(trxDate,1,10) < ?
-    GROUP BY substr(trxDate,1,10) ORDER BY d`,
-    [loan.loanAccountId, loan.loanAccountId, loan.loanAccountId, loan.loanAccountId, from, ymd]);
-  let cur = from, acc = 0;
-  for (const r of rows) {
-    if (r.d > cur) { acc += Math.max(bal, 0) * _loanDays(cur, r.d); cur = r.d; }
-    bal += Number(r.chg) || 0;
+    GROUP BY substr(trxDate,1,10)`,
+    [loan.loanAccountId, loan.loanAccountId, loan.loanAccountId, loan.loanAccountId, from, ymd]).forEach(r => { chg[r.d] = Number(r.c) || 0; });
+  let bal = _loanBalanceBefore(loan, from), acc = 0, rateChanged = false;
+  for (let d = from; d < ymd; d = _loanAddDays(d, 1)) {
+    bal += chg[d] || 0;                       // that day's draws / payments count from that day
+    const t = _loanTermsOn(rates, d);
+    if (t.rate !== pay.rate || t.method !== pay.method) rateChanged = true;
+    const basis = (_LOAN_METHODS[t.method].basis) || _LOAN_METHODS[pay.method].basis;
+    acc += Math.max(bal, 0) * t.rate / 100 / basis;
   }
-  acc += Math.max(bal, 0) * _loanDays(cur, ymd);
-  return { method: 'daily', balance, rate, interest: _loanRound(acc * rate / 100 / 365), days: _loanDays(from, ymd), from };
+  return { method: pay.method, balance, rate: pay.rate, interest: _loanRound(acc), days: _loanDays(from, ymd), from, rateChanged };
 }
 // Plain-words line describing the estimate, for the form and the loans list.
 function _loanEstText(loan, est) {
-  const rateTxt = (Number(loan.annualRate) || 0).toLocaleString(undefined, { maximumFractionDigits: 3 }) + '%';
-  if (est.method === 'daily') {
+  const rateTxt = (Number(est.rate) || 0).toLocaleString(undefined, { maximumFractionDigits: 3 }) + '%';
+  if (est.method !== 'monthly') {
+    const basis = _LOAN_METHODS[est.method].basis;
     return est.from
-      ? `${est.days} days of interest at ${rateTxt} \u00f7 365 since ${fmtDate(est.from + 'T12:00:00.000Z')} on the balance each day (now ${fmtCurrency(est.balance, 2)}) = ${fmtCurrency(est.interest, 2)}`
+      ? `${est.days} days of interest at ${rateTxt} ÷ ${basis} since ${fmtDate(est.from + 'T12:00:00.000Z')} on the balance each day (now ${fmtCurrency(est.balance, 2)})${est.rateChanged ? ', with the earlier rate before its change' : ''} = ${fmtCurrency(est.interest, 2)}`
       : 'No earlier payment or disbursement on this loan to count days from';
   }
-  return `Balance ${fmtCurrency(est.balance, 2)} \u00d7 ${rateTxt} \u00f7 12 = ${fmtCurrency(est.interest, 2)}`;
+  return `Balance ${fmtCurrency(est.balance, 2)} × ${rateTxt} ÷ 12 = ${fmtCurrency(est.interest, 2)}`;
 }
 // Payment amount the loan suggests for a payment on ymd: the set monthly
 // payment, or for an interest-only loan the estimated interest plus escrow.
@@ -5636,7 +5671,7 @@ function _loanRepRows() {
     const nextInt = _loanInterestEst(l, nextDate).interest;
     const sugAmt = _loanSuggestedAmount(l, nextDate);
     const rate = (Number(l.annualRate) || 0).toLocaleString(undefined, { maximumFractionDigits: 3 }) + '%'
-      + (l.interestMethod === 'daily' ? ' daily' : '') + (l.interestOnly ? ' &middot; interest only' : '');
+      + (_LOAN_METHODS[l.interestMethod] && _LOAN_METHODS[l.interestMethod].short ? ' ' + _LOAN_METHODS[l.interestMethod].short : '') + (l.interestOnly ? ' &middot; interest only' : '');
     return `<tr class="border-t border-slate-100 hover:bg-slate-50 ${active ? '' : 'opacity-50'}">
       <td data-label="Name" class="px-3 py-2 text-sm font-medium text-slate-800">${escHtml(l.name)}
         <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700 whitespace-nowrap">Loan</span>
@@ -5708,15 +5743,20 @@ function loanShowModal(id) {
         <div class="grid grid-cols-2 gap-3">
           <div>
             <label class="block text-xs text-slate-500 mb-1">Annual interest rate (%)</label>
-            <input id="loanRate" type="text" inputmode="decimal" placeholder="e.g. 6.25" value="${l ? escHtml(String(l.annualRate ?? '')) : ''}" class="${IC}">
+            <input id="loanRate" type="text" inputmode="decimal" placeholder="e.g. 6.25" value="${l ? escHtml(String(l.annualRate ?? '')) : ''}" oninput="_loanRateChangedUI()" class="${IC}">
           </div>
           <div>
             <label class="block text-xs text-slate-500 mb-1">Interest is charged</label>
-            <select id="loanMethod" class="${IC}">
-              <option value="monthly" ${!l || l.interestMethod !== 'daily' ? 'selected' : ''}>Monthly (balance &times; rate &divide; 12)</option>
-              <option value="daily" ${l && l.interestMethod === 'daily' ? 'selected' : ''}>By the day (rate &divide; 365 &times; days)</option>
+            <select id="loanMethod" onchange="_loanRateChangedUI()" class="${IC}">
+              ${Object.entries(_LOAN_METHODS).map(([k, m]) => `<option value="${k}" ${(l?.interestMethod || 'monthly') === k ? 'selected' : ''}>${escHtml(m.label)}</option>`).join('')}
             </select>
           </div>
+          ${l ? `<div id="loanEffWrap" class="col-span-2" style="display:none">
+            <label class="block text-xs text-slate-500 mb-1">Rate or basis change takes effect from <span class="text-slate-400">(earlier dates keep the old terms; posted entries are not changed)</span></label>
+            <input id="loanEff" type="date" value="${localYmd()}" class="${IC}">
+          </div>` : ''}
+          ${l ? (() => { const h = _loanRates(l); return h.length > 1 || h[0].effectiveDate !== '0000-01-01'
+            ? `<div class="col-span-2 text-xs text-slate-500">History: ${h.map(r => `${r.effectiveDate === '0000-01-01' ? 'start' : escHtml(fmtDate(r.effectiveDate + 'T12:00:00.000Z'))} ${(+r.annualRate).toLocaleString(undefined, { maximumFractionDigits: 3 })}% ${escHtml((_LOAN_METHODS[r.interestMethod] || _LOAN_METHODS.monthly).short || 'monthly')}`).join(' &rarr; ')}</div>` : ''; })() : ''}
           <label class="col-span-2 flex items-start gap-2 cursor-pointer select-none">
             <input id="loanIntOnly" type="checkbox" ${l && l.interestOnly ? 'checked' : ''} class="w-4 h-4 mt-0.5 accent-blue-700">
             <span class="text-sm text-slate-700">Interest only <span class="text-xs text-slate-400">(each payment is the interest, plus escrow if any; the payment amount is worked out for you)</span></span>
@@ -5756,6 +5796,18 @@ function loanShowModal(id) {
   document.body.appendChild(m);
 }
 
+// Edit form: show "takes effect from" once the rate or basis is changed.
+function _loanRateChangedUI() {
+  const w = document.getElementById('loanEffWrap');
+  if (!w) return;
+  const id = document.getElementById('loanId').value;
+  const l = id && query('SELECT annualRate, interestMethod FROM Loan WHERE id=?', [id])[0];
+  if (!l) return;
+  const rate = parseFloat(String(document.getElementById('loanRate').value).replace(/[%\s]/g, ''));
+  const changed = rate !== Number(l.annualRate) || document.getElementById('loanMethod').value !== (l.interestMethod || 'monthly');
+  w.style.display = changed ? '' : 'none';
+}
+function loanDelete_rates(id) { try { db.run('DELETE FROM LoanRate WHERE loanId=?', [id]); } catch (e) {} }
 function loanSave() {
   const showErr = msg => { const e = document.getElementById('loanErr'); if (e) { e.textContent = msg; e.style.display = 'block'; } };
   const id     = document.getElementById('loanId').value;
@@ -5773,7 +5825,8 @@ function loanSave() {
   const pmt    = pmtRaw ? evalAmountFormula(pmtRaw) : null;
   const pDay   = parseInt(document.getElementById('loanDay').value) || null;
   const lNotes = document.getElementById('loanNotes').value.trim() || null;
-  const method = document.getElementById('loanMethod').value === 'daily' ? 'daily' : 'monthly';
+  const method = _LOAN_METHODS[document.getElementById('loanMethod').value] ? document.getElementById('loanMethod').value : 'monthly';
+  const effDate = document.getElementById('loanEff')?.value || localYmd();
   const intOnly = document.getElementById('loanIntOnly').checked ? 1 : 0;
   if (!name)   return showErr('Name is required.');
   if (pmtRaw && (isNaN(pmt) || pmt < 0)) return showErr('Monthly payment must be zero or more.');
@@ -5791,6 +5844,7 @@ function loanSave() {
   }
   const now = new Date().toISOString();
   const lid = id || genId();
+  const prev = id ? query('SELECT annualRate, interestMethod FROM Loan WHERE id=?', [id])[0] : null;
   try {
     if (id) {
       db.run(`UPDATE Loan SET name=?, loanAccountId=?, interestAccountId=?, annualRate=?, escrowAccountId=?, escrowAmount=?, status=?, updatedAt=? WHERE id=?`,
@@ -5798,6 +5852,17 @@ function loanSave() {
     } else {
       db.run(`INSERT INTO Loan (id,name,loanAccountId,interestAccountId,annualRate,escrowAccountId,escrowAmount,status,createdAt,updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?)`,
         [lid, name, acctId, intId, rate, escId, escId ? escAmt : null, status, now, now]);
+    }
+    // Rate / basis history: a change on an existing loan applies from its
+    // effective date only. Seed the history with the old terms first.
+    if (id && prev && (Number(prev.annualRate) !== rate || (prev.interestMethod || 'monthly') !== method)) {
+      if (!queryVal('SELECT COUNT(*) FROM LoanRate WHERE loanId=?', [lid])) {
+        db.run('INSERT INTO LoanRate (id,loanId,effectiveDate,annualRate,interestMethod,createdAt) VALUES (?,?,?,?,?,?)',
+          [genId(), lid, '0000-01-01', Number(prev.annualRate) || 0, prev.interestMethod || 'monthly', now]);
+      }
+      db.run('DELETE FROM LoanRate WHERE loanId=? AND effectiveDate>=?', [lid, effDate]);
+      db.run('INSERT INTO LoanRate (id,loanId,effectiveDate,annualRate,interestMethod,createdAt) VALUES (?,?,?,?,?,?)',
+        [genId(), lid, effDate, rate, method, now]);
     }
     db.run('UPDATE Loan SET lender=?, paymentAccountId=?, monthlyPayment=?, paymentDay=?, notes=?, interestMethod=?, interestOnly=? WHERE id=?',
       [lender, payId, pmt, pDay, lNotes, method, intOnly, lid]);
@@ -5814,7 +5879,7 @@ function _loanRefresh() {
 }
 function loanDelete(id) {
   if (!confirm('Delete this loan setup? Transactions already posted are not changed. Templates and future transactions for it will post whole.')) return;
-  try { db.run('DELETE FROM Loan WHERE id=?', [id]); syncAfterWrite(); _loanRefresh(); }
+  try { db.run('DELETE FROM Loan WHERE id=?', [id]); loanDelete_rates(id); syncAfterWrite(); _loanRefresh(); }
   catch (e) { alert('Error: ' + e.message); }
 }
 
