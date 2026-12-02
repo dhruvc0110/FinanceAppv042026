@@ -2099,7 +2099,8 @@ function startApp() {
       createdAt TEXT NOT NULL, updatedAt TEXT NOT NULL)`);
   } catch(e) { console.warn('Loan init:', e.message); }
   // Loan details + defaults for the payment form (pay-from account, amount, day).
-  for (const col of ['paymentAccountId TEXT', 'monthlyPayment REAL', 'paymentDay INTEGER', 'lender TEXT', 'notes TEXT']) {
+  for (const col of ['paymentAccountId TEXT', 'monthlyPayment REAL', 'paymentDay INTEGER', 'lender TEXT', 'notes TEXT',
+                     "interestMethod TEXT DEFAULT 'monthly'", 'interestOnly INTEGER NOT NULL DEFAULT 0']) {
     try { db.run(`ALTER TABLE Loan ADD COLUMN ${col}`); } catch(e) { /* already there */ }
   }
   for (const tbl of ['RepeatableTransaction', 'FutureTransaction']) {
@@ -2616,7 +2617,7 @@ function _txFormModalHtml(ic) {
           </div>
           <div>
             <label class="block text-xs text-slate-500 mb-1">Amount</label>
-            <input id="txFormAmt" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="0.00, -25 or 10*5+4*15" oninput="_txFormPreviewUpdate()" class="${ic}">
+            <input id="txFormAmt" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="0.00, -25 or 10*5+4*15" oninput="_txLoanAmtAuto=false;_txFormPreviewUpdate()" class="${ic}">
             <div id="txFormAmtCalc" class="text-xs text-slate-500 mt-1" style="display:none"></div>
           </div>
           <div class="col-span-2">
@@ -5268,16 +5269,79 @@ function _loanBalanceBefore(loan, ymd) {
   return _loanRound(cr - dr);
 }
 
-// Estimated split of a payment of `total` made on ymd.
+// Whole days between two YYYY-MM-DD dates.
+function _loanDays(a, b) {
+  return Math.round((Date.UTC(+b.slice(0,4), +b.slice(5,7) - 1, +b.slice(8,10)) - Date.UTC(+a.slice(0,4), +a.slice(5,7) - 1, +a.slice(8,10))) / 86400000);
+}
+// Date of the last payment on the loan before ymd: a posted row debiting the
+// loan account, or an interest leg ("... - interest") debiting its interest
+// account (an interest-only payment has no principal leg). Falls back to the
+// first row on the loan account (the first disbursement). '' if none.
+function _loanLastPaidBefore(loan, ymd) {
+  const d = queryVal(`SELECT MAX(substr(trxDate,1,10)) FROM "Transaction" WHERE substr(trxDate,1,10) < ?
+      AND (drAccountId=? OR (drAccountId=? AND description LIKE '% - interest'))`,
+    [ymd, loan.loanAccountId, loan.interestAccountId]);
+  if (d) return d;
+  return queryVal(`SELECT MIN(substr(trxDate,1,10)) FROM "Transaction" WHERE crAccountId=? AND substr(trxDate,1,10) < ?`,
+    [loan.loanAccountId, ymd]) || '';
+}
+// Interest estimate for a payment on ymd.
+//   monthly: balance before ymd × rate ÷ 12
+//   daily:   Σ balance each day × rate ÷ 365, from the last payment to ymd
+//            (a tranche drawn mid-period only accrues from its own date)
+function _loanInterestEst(loan, ymd) {
+  const rate = Number(loan.annualRate) || 0;
+  const balance = _loanBalanceBefore(loan, ymd);
+  if (loan.interestMethod !== 'daily') {
+    return { method: 'monthly', balance, rate, interest: _loanRound(Math.max(balance, 0) * rate / 1200) };
+  }
+  const from = _loanLastPaidBefore(loan, ymd);
+  if (!from) return { method: 'daily', balance, rate, interest: 0, days: 0, from: '' };
+  // balance at the end of the last payment day, then step through later rows
+  let bal = _loanBalanceBefore(loan, from) + 0;
+  const rows = query(`SELECT substr(trxDate,1,10) AS d,
+      SUM(CASE WHEN crAccountId=? THEN amount ELSE 0 END) - SUM(CASE WHEN drAccountId=? THEN amount ELSE 0 END) AS chg
+    FROM "Transaction" WHERE (drAccountId=? OR crAccountId=?) AND substr(trxDate,1,10) >= ? AND substr(trxDate,1,10) < ?
+    GROUP BY substr(trxDate,1,10) ORDER BY d`,
+    [loan.loanAccountId, loan.loanAccountId, loan.loanAccountId, loan.loanAccountId, from, ymd]);
+  let cur = from, acc = 0;
+  for (const r of rows) {
+    if (r.d > cur) { acc += Math.max(bal, 0) * _loanDays(cur, r.d); cur = r.d; }
+    bal += Number(r.chg) || 0;
+  }
+  acc += Math.max(bal, 0) * _loanDays(cur, ymd);
+  return { method: 'daily', balance, rate, interest: _loanRound(acc * rate / 100 / 365), days: _loanDays(from, ymd), from };
+}
+// Plain-words line describing the estimate, for the form and the loans list.
+function _loanEstText(loan, est) {
+  const rateTxt = (Number(loan.annualRate) || 0).toLocaleString(undefined, { maximumFractionDigits: 3 }) + '%';
+  if (est.method === 'daily') {
+    return est.from
+      ? `${est.days} days of interest at ${rateTxt} \u00f7 365 since ${fmtDate(est.from + 'T12:00:00.000Z')} on the balance each day (now ${fmtCurrency(est.balance, 2)}) = ${fmtCurrency(est.interest, 2)}`
+      : 'No earlier payment or disbursement on this loan to count days from';
+  }
+  return `Balance ${fmtCurrency(est.balance, 2)} \u00d7 ${rateTxt} \u00f7 12 = ${fmtCurrency(est.interest, 2)}`;
+}
+// Payment amount the loan suggests for a payment on ymd: the set monthly
+// payment, or for an interest-only loan the estimated interest plus escrow.
+function _loanSuggestedAmount(loan, ymd) {
+  if (loan.interestOnly) {
+    const esc = loan.escrowAccountId ? _loanRound(loan.escrowAmount) : 0;
+    return _loanRound(_loanInterestEst(loan, ymd).interest + esc);
+  }
+  return Number(loan.monthlyPayment) > 0 ? _loanRound(loan.monthlyPayment) : null;
+}
+
+// Estimated split of a payment of `total` made on ymd. An interest-only loan
+// puts everything after escrow into interest.
 function _loanSplitCalc(loan, total, ymd) {
   total = _loanRound(total);
-  const bal = _loanBalanceBefore(loan, ymd);
-  const rate = Number(loan.annualRate) || 0;
+  const est = _loanInterestEst(loan, ymd);
   let escrow = loan.escrowAccountId ? _loanRound(loan.escrowAmount) : 0;
   escrow = Math.max(0, Math.min(escrow, Math.max(total, 0)));
-  let interest = _loanRound(Math.max(bal, 0) * rate / 100 / 12);
+  let interest = loan.interestOnly ? _loanRound(Math.max(total - escrow, 0)) : est.interest;
   interest = Math.max(0, Math.min(interest, Math.max(total - escrow, 0)));
-  return { balance: bal, rate, interest, escrow, principal: _loanRound(total - escrow - interest) };
+  return { balance: est.balance, rate: est.rate, est, interest, escrow, principal: _loanRound(total - escrow - interest) };
 }
 
 // Post the legs of one payment. p: { loan, date (YYYY-MM-DD), interest, escrow,
@@ -5332,6 +5396,7 @@ function _loanPostScheduled(row, date, source, firstId) {
 
 // ── Transaction form: the split panel ─────────────────────────
 let _txLoanIntTouched = false;   // interest / escrow typed by hand: stop re-estimating
+let _txLoanAmtAuto = false;      // Amount was filled from the loan (not typed)
 function _txFormLoanHtml(ic) {
   return `
           <div class="col-span-2" id="txFormLoanWrap" style="display:none">
@@ -5399,6 +5464,12 @@ function _txFormLoanUpdate(amt) {
   }
   fields.style.display = '';
   const date = document.getElementById('txFormDate')?.value || localYmd();
+  if (_txLoanAmtAuto && loan.interestOnly) {
+    // amount was filled by the app: keep it in step with the date
+    const sug = _loanSuggestedAmount(loan, date);
+    const amtEl = document.getElementById('txFormAmt');
+    if (amtEl && sug != null && evalAmountFormula(amtEl.value) !== sug) { amtEl.value = sug.toFixed(2); amt = sug; }
+  }
   const total = isNaN(amt) ? 0 : amt;
   const est = _loanSplitCalc(loan, total, date);
   const intEl = document.getElementById('txFormLoanInt'), escEl = document.getElementById('txFormLoanEsc');
@@ -5414,7 +5485,7 @@ function _txFormLoanUpdate(amt) {
   const principal = _loanRound(total - (interest || 0) - (escrow || 0));
   document.getElementById('txFormLoanPrin').innerHTML = err ? '&mdash;'
     : `<span class="${principal < 0 ? 'text-red-600' : ''}">${fmtCurrency(principal, 2)}</span>`;
-  hint.innerHTML = `Estimated from balance ${fmtCurrency(est.balance, 2)} &times; ${rateTxt} &divide; 12 = ${fmtCurrency(_loanRound(Math.max(est.balance,0) * est.rate / 1200), 2)}. Change it to match your statement.`
+  hint.innerHTML = `${loan.interestOnly ? 'Interest only. ' : ''}Estimate: ${escHtml(_loanEstText(loan, est.est))}. Change it to match your statement.`
     + (_txLoanIntTouched ? ` <button type="button" onclick="_txLoanIntTouched=false;_txFormPreviewUpdate()" class="text-blue-600 hover:underline">Re-estimate</button>` : '');
   if (!err && principal < 0) err = 'Interest' + (loan.escrowAccountId ? ' and escrow are' : ' is') + ' more than the payment.';
   // Show the entries that Save will post, one row per account.
@@ -5425,7 +5496,7 @@ function _txFormLoanUpdate(amt) {
     const rows = [[loan.loanAccountId, principal, 'principal'], [loan.interestAccountId, interest, 'interest']];
     if (loan.escrowAccountId) rows.push([loan.escrowAccountId, escrow, 'escrow']);
     legsEl.innerHTML = err ? '' : `<div class="bg-white border border-blue-100 rounded-md text-xs">
-      <div class="px-2 py-1 text-slate-500 font-semibold border-b border-blue-50">Save will ${future ? 'schedule' : 'post'} ${rows.filter(r => Math.abs(r[1]) >= 0.005).length} entries${future ? ' in Future Transactions (they post on ' + escHtml(fmtDate(date + 'T12:00:00.000Z')) + ')' : ''}</div>
+      <div class="px-2 py-1 text-slate-500 font-semibold border-b border-blue-50">Save will ${future ? 'schedule' : 'post'} ${(n => n + (n === 1 ? ' entry' : ' entries'))(rows.filter(r => Math.abs(r[1]) >= 0.005).length)}${future ? ' in Future Transactions (they post on ' + escHtml(fmtDate(date + 'T12:00:00.000Z')) + ')' : ''}</div>
       ${rows.filter(r => Math.abs(r[1]) >= 0.005).map(([id, v, lbl]) => `<div class="flex justify-between gap-2 px-2 py-1 border-b border-blue-50 last:border-0">
         <span class="text-slate-700">DR ${nm(id)} <span class="text-slate-400">(${lbl})</span> &middot; CR ${crId ? nm(crId) : '<span class="text-red-500">pick CR account</span>'}</span>
         <span class="font-semibold text-slate-800 whitespace-nowrap">${fmtCurrency(v, 2)}</span></div>`).join('')}
@@ -5437,6 +5508,7 @@ function _txFormLoanUpdate(amt) {
 // Reset the panel when the form opens.
 function _txFormLoanReset() {
   _txLoanIntTouched = false;
+  _txLoanAmtAuto = false;
   const cb = document.getElementById('txFormLoanSplit');
   if (cb) cb.checked = true;
 }
@@ -5500,7 +5572,8 @@ function _txFormLoanDefaults() {
     acctPickerRefreshSub('formCrSub', loan.paymentAccountId);
   }
   const amtEl = document.getElementById('txFormAmt');
-  if (amtEl && !amtEl.value.trim() && Number(loan.monthlyPayment) > 0) amtEl.value = loan.monthlyPayment;
+  const sug = _loanSuggestedAmount(loan, document.getElementById('txFormDate')?.value || localYmd());
+  if (amtEl && !amtEl.value.trim() && sug != null) { amtEl.value = sug.toFixed(2); _txLoanAmtAuto = true; }
   const descEl = document.getElementById('txFormDesc');
   if (descEl && !descEl.value.trim()) descEl.value = loan.name + ' payment';
 }
@@ -5520,11 +5593,28 @@ function loanPay(id) {
     if (dom) date = new Date(now.getFullYear(), now.getMonth(), dom).toLocaleDateString('en-CA');
   }
   document.getElementById('txFormDate').value = date;
-  document.getElementById('txFormAmt').value  = Number(loan.monthlyPayment) > 0 ? loan.monthlyPayment : '';
+  { const sug = _loanSuggestedAmount(loan, date);
+    document.getElementById('txFormAmt').value = sug != null ? sug.toFixed(2) : '';
+    _txLoanAmtAuto = sug != null; }
   document.getElementById('txFormDesc').value = loan.name + ' payment';
   acctPickerSetValue('formDrAcct', loan.loanAccountId); acctPickerRefreshSub('formDrSub', loan.loanAccountId);
   if (loan.paymentAccountId) { acctPickerSetValue('formCrAcct', loan.paymentAccountId); acctPickerRefreshSub('formCrSub', loan.paymentAccountId); }
   _txFormPreviewUpdate();
+}
+
+// Next payment date: this month's payment day if still ahead, else next
+// month's; today when the loan has no payment day.
+function _loanNextDue(loan) {
+  const today = localYmd();
+  if (!loan.paymentDay) return today;
+  const now = new Date();
+  for (let k = 0; k < 2; k++) {
+    const y = now.getFullYear(), m = now.getMonth() + k;
+    const d = new Date(y, m, _resolveDom(+loan.paymentDay, new Date(y, m, 1).getFullYear(), new Date(y, m, 1).getMonth()));
+    const ymd = d.toLocaleDateString('en-CA');
+    if (ymd >= today) return ymd;
+  }
+  return today;
 }
 
 // Rows for the Loans section of the Repeatable page: one per saved loan,
@@ -5542,15 +5632,18 @@ function _loanRepRows() {
   return loans.map(l => {
     const active = l.status === 'ACTIVE';
     const bal = _loanBalanceBefore(l, '9999-12-31');
-    const nextInt = _loanRound(Math.max(bal, 0) * (Number(l.annualRate) || 0) / 1200);
-    const rate = (Number(l.annualRate) || 0).toLocaleString(undefined, { maximumFractionDigits: 3 }) + '%';
+    const nextDate = _loanNextDue(l);
+    const nextInt = _loanInterestEst(l, nextDate).interest;
+    const sugAmt = _loanSuggestedAmount(l, nextDate);
+    const rate = (Number(l.annualRate) || 0).toLocaleString(undefined, { maximumFractionDigits: 3 }) + '%'
+      + (l.interestMethod === 'daily' ? ' daily' : '') + (l.interestOnly ? ' &middot; interest only' : '');
     return `<tr class="border-t border-slate-100 hover:bg-slate-50 ${active ? '' : 'opacity-50'}">
       <td data-label="Name" class="px-3 py-2 text-sm font-medium text-slate-800">${escHtml(l.name)}
         <span class="ml-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-700 whitespace-nowrap">Loan</span>
         ${l.lender ? `<div class="text-xs font-normal text-slate-400">${escHtml(l.lender)}</div>` : ''}</td>
       <td data-label="Description" class="px-3 py-2 text-sm text-slate-600">${escHtml(l.name)} payment
         <div class="text-xs text-slate-400">${rate} &middot; balance ${fmtCurrency(bal, 2)} &middot; next interest ${fmtCurrency(nextInt, 2)} to ${escHtml(l.iCode || '')} ${escHtml(l.iName || '')}${l.escrowAccountId ? ' &middot; escrow ' + fmtCurrency(+l.escrowAmount || 0, 2) : ''}</div></td>
-      <td data-label="Amount" class="px-3 py-2 text-sm text-slate-800 text-right font-medium">${Number(l.monthlyPayment) > 0 ? fmtCurrency(+l.monthlyPayment, 2) : '—'}</td>
+      <td data-label="Amount" class="px-3 py-2 text-sm text-slate-800 text-right font-medium">${sugAmt != null ? (l.interestOnly ? '≈ ' : '') + fmtCurrency(sugAmt, 2) : '<span class="text-xs font-normal text-slate-400">varies</span>'}</td>
       <td data-label="DR Account" class="px-3 py-2 text-xs text-slate-500">${escHtml(l.lCode || '')} ${escHtml(l.lName || '')}</td>
       <td data-label="CR Account" class="px-3 py-2 text-xs text-slate-500">${escHtml(l.pCode || '')} ${escHtml(l.pName || '—')}</td>
       <td data-label="Day" class="px-3 py-2 text-sm text-slate-500 text-center">${_domDisplay(l.paymentDay)}</td>
@@ -5604,7 +5697,7 @@ function loanShowModal(id) {
         </div>
         <div class="grid grid-cols-2 gap-3">
           <div>
-            <label class="block text-xs text-slate-500 mb-1">Monthly payment <span class="text-slate-400">(default amount)</span></label>
+            <label class="block text-xs text-slate-500 mb-1">Monthly payment <span class="text-slate-400">(blank if it varies)</span></label>
             <input id="loanPmt" type="text" inputmode="decimal" placeholder="0.00" value="${l && l.monthlyPayment ? escHtml(String(l.monthlyPayment)) : ''}" class="${IC}">
           </div>
           <div>
@@ -5617,6 +5710,17 @@ function loanShowModal(id) {
             <label class="block text-xs text-slate-500 mb-1">Annual interest rate (%)</label>
             <input id="loanRate" type="text" inputmode="decimal" placeholder="e.g. 6.25" value="${l ? escHtml(String(l.annualRate ?? '')) : ''}" class="${IC}">
           </div>
+          <div>
+            <label class="block text-xs text-slate-500 mb-1">Interest is charged</label>
+            <select id="loanMethod" class="${IC}">
+              <option value="monthly" ${!l || l.interestMethod !== 'daily' ? 'selected' : ''}>Monthly (balance &times; rate &divide; 12)</option>
+              <option value="daily" ${l && l.interestMethod === 'daily' ? 'selected' : ''}>By the day (rate &divide; 365 &times; days)</option>
+            </select>
+          </div>
+          <label class="col-span-2 flex items-start gap-2 cursor-pointer select-none">
+            <input id="loanIntOnly" type="checkbox" ${l && l.interestOnly ? 'checked' : ''} class="w-4 h-4 mt-0.5 accent-blue-700">
+            <span class="text-sm text-slate-700">Interest only <span class="text-xs text-slate-400">(each payment is the interest, plus escrow if any; the payment amount is worked out for you)</span></span>
+          </label>
           <div>
             <label class="block text-xs text-slate-500 mb-1">Status</label>
             <select id="loanStatus" class="${IC}">
@@ -5669,6 +5773,8 @@ function loanSave() {
   const pmt    = pmtRaw ? evalAmountFormula(pmtRaw) : null;
   const pDay   = parseInt(document.getElementById('loanDay').value) || null;
   const lNotes = document.getElementById('loanNotes').value.trim() || null;
+  const method = document.getElementById('loanMethod').value === 'daily' ? 'daily' : 'monthly';
+  const intOnly = document.getElementById('loanIntOnly').checked ? 1 : 0;
   if (!name)   return showErr('Name is required.');
   if (pmtRaw && (isNaN(pmt) || pmt < 0)) return showErr('Monthly payment must be zero or more.');
   if (!acctId) return showErr('Loan account is required — search and select from the list.');
@@ -5693,8 +5799,8 @@ function loanSave() {
       db.run(`INSERT INTO Loan (id,name,loanAccountId,interestAccountId,annualRate,escrowAccountId,escrowAmount,status,createdAt,updatedAt) VALUES (?,?,?,?,?,?,?,?,?,?)`,
         [lid, name, acctId, intId, rate, escId, escId ? escAmt : null, status, now, now]);
     }
-    db.run('UPDATE Loan SET lender=?, paymentAccountId=?, monthlyPayment=?, paymentDay=?, notes=? WHERE id=?',
-      [lender, payId, pmt, pDay, lNotes, lid]);
+    db.run('UPDATE Loan SET lender=?, paymentAccountId=?, monthlyPayment=?, paymentDay=?, notes=?, interestMethod=?, interestOnly=? WHERE id=?',
+      [lender, payId, pmt, pDay, lNotes, method, intOnly, lid]);
     syncAfterWrite();
     document.getElementById('loanModal')?.remove();
     _loanRefresh();
@@ -13466,7 +13572,7 @@ function renderRepeatableInner(container) {
         <span class="text-xs text-slate-400">${label}</span>
         ${isLoans ? `<button onclick="loanShowModal('')" class="ml-auto text-xs border border-blue-300 text-blue-700 bg-white rounded px-2 py-0.5 hover:bg-blue-50 font-medium">+ New Loan</button>` : ''}
       </div>
-      ${isLoans ? `<p class="text-xs text-slate-500 px-1 pt-1">Each loan's Play records a payment split into principal and interest (and escrow if set up), using the loan's accounts. Interest is estimated as balance &times; rate &divide; 12; type the statement's figure over it.</p>` : ''}
+      ${isLoans ? `<p class="text-xs text-slate-500 px-1 pt-1">Each loan's Play records a payment split into principal and interest (and escrow if set up), using the loan's accounts. Interest is estimated monthly (balance &times; rate &divide; 12) or by the day, as set on each loan; type the statement's figure over it.</p>` : ''}
       <div class="rounded-lg border border-slate-200 overflow-x-auto mt-1">
         ${rows ? `<table class="w-full md:min-w-[760px] table-mobile-cards">${thead}<tbody>${rows}</tbody></table>`
           : `<div class="p-4 text-center text-sm text-slate-400">No loans yet. Click <strong>+ New Loan</strong> to set one up.</div>`}
