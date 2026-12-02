@@ -15,6 +15,7 @@ Read at the start of every session. Append, don't rewrite. Each entry: what / wh
 - **Where loans live (Dhruv, 2026-12-02):** in the Loans section of Transactions › Repeatable, one row per loan with Play / Edit / Del and a "+ New Loan" button, not in Settings › Configuration.
 - **Interest estimate vs Mazda statements (2026-12-02):** balances matched the app to the cent, but Mazda's interest (Oct $25.42, Nov $24.30 at 2.9%, payments received Sep 28 / Oct 25 / Nov 25) fits neither monthly nor daily simple interest. Decided with Dhruv: keep balance × rate ÷ 12 as a guide and type the statement's interest. Don't re-try a daily method without new statement data.
 - **Daily interest + interest only (Dhruv, 2026-12-02):** per-loan options for loans like Sallie Mae whose payment depends on days in the month. Mazda stays monthly.
+- **Payment covers the current month only (Dhruv, 2026-12-02):** daily interest never counts further back than one month before the payment date, even with no earlier payment on record.
 - **Bases + rate changes (Dhruv, 2026-12-02):** three bases (Monthly, Daily/365, Daily/360) so he can switch a loan's basis later if it doesn't match the lender. Any rate or basis change is prospective only: it takes an effective date and is kept in LoanRate; estimates before that date keep the old terms, and posted entries are never changed.
 
 ---
