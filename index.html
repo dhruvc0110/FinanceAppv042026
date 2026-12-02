@@ -5099,7 +5099,13 @@ function txSaveForm() {
       // _txSaveToFuture is set by ftShowNewForm() for the Future Transactions page
       const isFuture = (typeof _txSaveToFuture !== 'undefined' && _txSaveToFuture) || date > localYmd();
       const id       = genId();
-      if (isFuture) {
+      if (loanSplit && !loanSplit.future) {
+        // Split now, with the amounts shown on the form (future dates go to
+        // Future Transactions as one row per leg and post on their date).
+        _loanPostPayment({ loan: loanSplit.loan, date, interest: loanSplit.interest, escrow: loanSplit.escrow,
+          principal: loanSplit.principal, desc, notes, crId, crSub, drSub, source: src || (isFuture ? 'Scheduled' : 'Manual'),
+          isPend, isPendPost, firstId: id, future: isFuture });
+      } else if (isFuture) {
         db.run(
           `INSERT INTO FutureTransaction
            (id,trxDate,period,description,amount,drAccountId,crAccountId,drSubId,crSubId,notes,importSource,isPending,isPendingPosting,createdAt,updatedAt)
@@ -5107,10 +5113,6 @@ function txSaveForm() {
           [id, trxDate, period, desc, amt, drId, crId, drSub||null, crSub||null, notes||null, src || 'Scheduled', isPend, isPendPost, now, now]
         );
         if (loanSplit) db.run('UPDATE FutureTransaction SET loanSplit=1 WHERE id=?', [id]);
-      } else if (loanSplit) {
-        _loanPostPayment({ loan: loanSplit.loan, date, interest: loanSplit.interest, escrow: loanSplit.escrow,
-          principal: loanSplit.principal, desc, notes, crId, crSub, drSub, source: src || 'Manual',
-          isPend, isPendPost, firstId: id });
       } else {
         db.run(
           `INSERT INTO "Transaction"
@@ -5295,8 +5297,11 @@ function _loanPostPayment(p) {
   const ids = [];
   for (const l of legs) {
     const id = l.id || genId();
-    db.run(
-      `INSERT OR IGNORE INTO "Transaction"
+    db.run(p.future
+      ? `INSERT OR IGNORE INTO FutureTransaction
+       (id,trxDate,period,description,amount,drAccountId,crAccountId,drSubId,crSubId,notes,importSource,isPending,isPendingPosting,createdAt,updatedAt)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      : `INSERT OR IGNORE INTO "Transaction"
        (id,trxDate,period,description,amount,drAccountId,crAccountId,drSubId,crSubId,notes,isReconciled,importSource,isPending,isPendingPosting,createdAt,updatedAt)
        VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?)`,
       [id, trxDate, period, p.desc + ' - ' + l.label, _loanRound(l.amt), l.dr, p.crId, l.drSub, p.crSub || null,
@@ -5350,6 +5355,7 @@ function _txFormLoanHtml(ic) {
                   <div id="txFormLoanPrin" class="text-sm font-semibold text-slate-800 py-1.5"></div>
                 </div>
               </div>
+              <div id="txFormLoanLegs"></div>
               <div id="txFormLoanHint" class="text-xs text-slate-500"></div>
             </div>
           </div>`;
@@ -5379,12 +5385,14 @@ function _txFormLoanUpdate(amt) {
   const fields = document.getElementById('txFormLoanFields');
   const hint = document.getElementById('txFormLoanHint');
   document.getElementById('txFormLoanEscWrap').style.display = loan.escrowAccountId ? '' : 'none';
+  { const lg = document.getElementById('txFormLoanLegs'); if (lg) lg.innerHTML = ''; }
   if (!on) {
     fields.style.display = 'none';
     hint.textContent = 'Posts whole to the loan account (e.g. an extra principal payment).';
     return null;
   }
-  if (future) {
+  const rawEditId = document.getElementById('txFormEditId')?.value || '';
+  if (future && rawEditId.startsWith('FT:')) {
     fields.style.display = 'none';
     hint.textContent = 'Splits when it posts, using the loan balance on that date.';
     return { loan, future: true };
@@ -5409,7 +5417,21 @@ function _txFormLoanUpdate(amt) {
   hint.innerHTML = `Estimated from balance ${fmtCurrency(est.balance, 2)} &times; ${rateTxt} &divide; 12 = ${fmtCurrency(_loanRound(Math.max(est.balance,0) * est.rate / 1200), 2)}. Change it to match your statement.`
     + (_txLoanIntTouched ? ` <button type="button" onclick="_txLoanIntTouched=false;_txFormPreviewUpdate()" class="text-blue-600 hover:underline">Re-estimate</button>` : '');
   if (!err && principal < 0) err = 'Interest' + (loan.escrowAccountId ? ' and escrow are' : ' is') + ' more than the payment.';
-  return { loan, future: false, interest, escrow, principal, err };
+  // Show the entries that Save will post, one row per account.
+  const legsEl = document.getElementById('txFormLoanLegs');
+  if (legsEl) {
+    const nm = id => { const a = id && query('SELECT code,name FROM Account WHERE id=?', [id])[0]; return a ? escHtml(a.code + ' ' + a.name) : '?'; };
+    const crId = acctPickerGetValue('formCrAcct');
+    const rows = [[loan.loanAccountId, principal, 'principal'], [loan.interestAccountId, interest, 'interest']];
+    if (loan.escrowAccountId) rows.push([loan.escrowAccountId, escrow, 'escrow']);
+    legsEl.innerHTML = err ? '' : `<div class="bg-white border border-blue-100 rounded-md text-xs">
+      <div class="px-2 py-1 text-slate-500 font-semibold border-b border-blue-50">Save will ${future ? 'schedule' : 'post'} ${rows.filter(r => Math.abs(r[1]) >= 0.005).length} entries${future ? ' in Future Transactions (they post on ' + escHtml(fmtDate(date + 'T12:00:00.000Z')) + ')' : ''}</div>
+      ${rows.filter(r => Math.abs(r[1]) >= 0.005).map(([id, v, lbl]) => `<div class="flex justify-between gap-2 px-2 py-1 border-b border-blue-50 last:border-0">
+        <span class="text-slate-700">DR ${nm(id)} <span class="text-slate-400">(${lbl})</span> &middot; CR ${crId ? nm(crId) : '<span class="text-red-500">pick CR account</span>'}</span>
+        <span class="font-semibold text-slate-800 whitespace-nowrap">${fmtCurrency(v, 2)}</span></div>`).join('')}
+    </div>`;
+  }
+  return { loan, future: false, later: !!future, interest, escrow, principal, err };
 }
 
 // Reset the panel when the form opens.
@@ -14012,7 +14034,9 @@ function repDelete(id) {
 function repPlay(id) {
   const r = query(`SELECT * FROM RepeatableTransaction WHERE id='${id}'`)[0];
   if (!r) return;
-  if (r.loanSplit && _loanForAccount(r.drAccountId)) { _repPlayLoan(r); return; }
+  // A template paying a set-up loan opens the full form with the split panel
+  // (the split box can still be unticked there for a whole payment).
+  if (_loanForAccount(r.drAccountId)) { _repPlayLoan(r); return; }
 
   window._acctPickerAccounts = query(
     "SELECT id,code,name,hasSubAccounts FROM Account WHERE isActive=1 ORDER BY code ASC"
